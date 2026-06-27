@@ -1,156 +1,180 @@
-package com.polyglotdb.coordinator;
+package com.polyglotdb;
 
-import java.nio.file.Path;
-
+import com.polyglotdb.core.OperationType;
+import com.polyglotdb.wal.WAL;
 import org.junit.jupiter.api.AfterEach;
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import com.polyglotdb.core.OperationType;
-import com.polyglotdb.engine.RocksDBEngine;
-import com.polyglotdb.wal.WAL;
-import com.polyglotdb.wal.WALIndex;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Tests for {@link WriteCoordinator}.
+ * Tests for {@link KVStore}.
  *
- * <p>Verifies that writes reach all three components in the correct
- * order and that WAL entries are created with the right operation type.
+ * <p>Covers basic operations, persistence across restarts,
+ * and crash recovery from WAL.
  */
-class WriteCoordinatorTest {
+class KVStoreTest {
 
     @TempDir
     Path tempDir;
 
-    private WAL wal;
-    private WALIndex walIndex;
-    private RocksDBEngine engine;
-    private WriteCoordinator coordinator;
+    private KVStore store;
 
     /**
-     * Set up all components before each test.
+     * Open a fresh KVStore before each test.
      */
     @BeforeEach
     void setUp() {
-        wal = new WAL(tempDir.resolve("wal.log"));
-        walIndex = new WALIndex(1000);
-        engine = new RocksDBEngine(tempDir.resolve("rocksdb"));
-        coordinator = new WriteCoordinator(wal, walIndex, engine);
+        store = new KVStore(tempDir);
     }
 
     /**
-     * Close engine and WAL after each test.
-     * WALIndex has no resources to close.
+     * Close the store after each test if still open.
      */
     @AfterEach
     void tearDown() {
-        if (engine != null && engine.isHealthy()) engine.close();
-        if (wal != null) {
-            try { wal.close(); } catch (Exception e) { /* ignore */ }
+        if (store != null) {
+            store.close();
+            store = null;
         }
     }
 
     /**
-     * Verify put() writes to both WAL index and engine.
+     * Verify basic put and get round trip.
      */
     @Test
-    void testPut() {
-        coordinator.put("key1", "value1".getBytes());
+    void testPutAndGet() {
+        store.put("key1", "value1".getBytes());
 
-        assertTrue(walIndex.contains("key1"));
-        assertArrayEquals("value1".getBytes(), engine.get("key1"));
+        assertArrayEquals("value1".getBytes(), store.get("key1"));
     }
 
     /**
-     * Verify put() creates a PUT entry in the WAL index with correct value.
+     * Verify get returns null for a key never written.
      */
     @Test
-    void testPutCreatesCorrectWALIndexEntry() {
-        coordinator.put("key1", "value1".getBytes());
-
-        var entry = walIndex.get("key1");
-        assertTrue(entry.isPresent());
-        assertTrue(entry.get().isPut());
-        assertArrayEquals("value1".getBytes(), entry.get().value());
+    void testGetNonExistent() {
+        assertNull(store.get("non-existent"));
     }
 
     /**
-     * Verify delete() removes from engine and adds tombstone to WAL index.
+     * Verify delete removes the key from both index and engine.
      */
     @Test
     void testDelete() {
-        coordinator.put("key1", "value1".getBytes());
-        coordinator.delete("key1");
+        store.put("key1", "value1".getBytes());
+        assertTrue(store.exists("key1"));
 
-        assertNull(engine.get("key1"));
+        store.delete("key1");
 
-        var entry = walIndex.get("key1");
-        assertTrue(entry.isPresent());
-        assertTrue(entry.get().isDelete());
+        assertFalse(store.exists("key1"));
+        assertNull(store.get("key1"));
     }
 
     /**
-     * Verify that consecutive put() calls assign strictly increasing
-     * sequence numbers.
+     * Verify second put overwrites the first value.
      */
     @Test
-    void testSequenceNumbersIncreasing() {
-        coordinator.put("key1", "v1".getBytes());
-        coordinator.put("key2", "v2".getBytes());
+    void testOverwrite() {
+        store.put("key1", "value1".getBytes());
+        store.put("key1", "value2".getBytes());
 
-        long seq1 = walIndex.get("key1").get().sequenceNumber();
-        long seq2 = walIndex.get("key2").get().sequenceNumber();
-
-        assertTrue(seq2 > seq1);
+        assertArrayEquals("value2".getBytes(), store.get("key1"));
     }
 
     /**
-     * Verify 10 keys all written correctly to engine.
+     * Verify data survives a clean close and reopen.
+     * This confirms RocksDB persistence is working.
      */
     @Test
-    void testMultiplePuts() {
-        for (int i = 0; i < 10; i++) {
-            coordinator.put("key-" + i, ("value-" + i).getBytes());
-        }
+    void testPersistenceAcrossRestart() {
+        store.put("key1", "value1".getBytes());
+        store.put("key2", "value2".getBytes());
+        store.close();
+        store = null;
 
-        for (int i = 0; i < 10; i++) {
-            assertArrayEquals(
-                ("value-" + i).getBytes(),
-                engine.get("key-" + i)
-            );
+        KVStore store2 = new KVStore(tempDir);
+        try {
+            assertArrayEquals("value1".getBytes(), store2.get("key1"));
+            assertArrayEquals("value2".getBytes(), store2.get("key2"));
+        } finally {
+            store2.close();
         }
     }
 
     /**
-     * Verify that WAL file contains a PUT entry for every put() call.
+     * Verify crash recovery.
+     *
+     * <p>Writes directly to WAL only - simulates a crash after WAL
+     * write but before engine write. Confirms KVStore replays the
+     * WAL entry to the engine on next startup.
      */
     @Test
-    void testWALHasEntryForEveryPut() {
-        coordinator.put("key1", "v1".getBytes());
-        coordinator.put("key2", "v2".getBytes());
+    void testCrashRecovery() throws Exception {
+        store.close();
+        store = null;
 
-        var entries = wal.readAll();
-        assertEquals(2, entries.size());
-        assertEquals(OperationType.PUT, entries.get(0).operation());
-        assertEquals(OperationType.PUT, entries.get(1).operation());
+        // Write to WAL only - engine has nothing
+        WAL wal = new WAL(tempDir.resolve("wal.log"));
+        wal.append(OperationType.PUT, "key1", "value1".getBytes());
+        wal.sync();
+        wal.close();
+
+        // Recovery should replay WAL entry to engine
+        KVStore recovered = new KVStore(tempDir);
+        try {
+            assertArrayEquals("value1".getBytes(), recovered.get("key1"));
+        } finally {
+            recovered.close();
+        }
     }
 
     /**
-     * Verify that WAL file contains a DELETE entry after delete() call.
+     * Verify null key throws IllegalArgumentException.
      */
     @Test
-    void testWALHasEntryForDelete() {
-        coordinator.put("key1", "v1".getBytes());
-        coordinator.delete("key1");
+    void testNullKey() {
+        assertThrows(IllegalArgumentException.class, () ->
+            store.put(null, "value".getBytes())
+        );
+    }
 
-        var entries = wal.readAll();
-        assertEquals(2, entries.size());
-        assertEquals(OperationType.PUT, entries.get(0).operation());
-        assertEquals(OperationType.DELETE, entries.get(1).operation());
+    /**
+     * Verify empty key throws IllegalArgumentException.
+     */
+    @Test
+    void testEmptyKey() {
+        assertThrows(IllegalArgumentException.class, () ->
+            store.put("", "value".getBytes())
+        );
+    }
+
+    /**
+     * Verify null value throws IllegalArgumentException.
+     */
+    @Test
+    void testNullValue() {
+        assertThrows(IllegalArgumentException.class, () ->
+            store.put("key", null)
+        );
+    }
+
+    /**
+     * Verify exists() returns false before write, true after write,
+     * and false after delete.
+     */
+    @Test
+    void testExistsLifecycle() {
+        assertFalse(store.exists("key1"));
+
+        store.put("key1", "value1".getBytes());
+        assertTrue(store.exists("key1"));
+
+        store.delete("key1");
+        assertFalse(store.exists("key1"));
     }
 }
