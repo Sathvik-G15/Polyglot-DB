@@ -233,4 +233,50 @@ class RocksDBEngineTest {
 
         assertArrayEquals(value, result);
     }
+
+    /**
+     * Verify that the engine is thread-safe under concurrent access.
+     * Multiple threads writing and reading simultaneously should not corrupt data.
+     */
+    @Test
+    void testConcurrentAccess() throws InterruptedException {
+        int threadCount = 10;
+        int keysPerThread = 100;
+        Thread[] threads = new Thread[threadCount];
+        Exception[] exceptions = new Exception[threadCount];
+
+        for (int t = 0; t < threadCount; t++) {
+            final int threadNum = t;
+            threads[t] = new Thread(() -> {
+                try {
+                    for (int i = 0; i < keysPerThread; i++) {
+                        String key = "concurrent-key-" + threadNum + "-" + i;
+                        String value = "value-" + threadNum + "-" + i;
+                        engine.put(key, value.getBytes());
+                    }
+                    for (int i = 0; i < keysPerThread; i++) {
+                        String key = "concurrent-key-" + threadNum + "-" + i;
+                        String expectedValue = "value-" + threadNum + "-" + i;
+                        byte[] retrieved = engine.get(key);
+                        assertArrayEquals(expectedValue.getBytes(), retrieved,
+                                "Thread " + threadNum + " key " + i + " should match");
+                    }
+                } catch (Exception e) {
+                    exceptions[threadNum] = e;
+                }
+            });
+        }
+
+        for (Thread thread : threads) {
+            thread.start();
+        }
+
+        for (Thread thread : threads) {
+            thread.join(10000);
+        }
+
+        for (Exception e : exceptions) {
+            assertNull(e, "No thread should throw an exception");
+        }
+    }
 }

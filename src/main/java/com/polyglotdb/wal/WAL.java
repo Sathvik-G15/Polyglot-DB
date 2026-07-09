@@ -12,72 +12,42 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Map;
+import java.util.zip.CRC32;
 
-/**
- * Write-Ahead Log for durability.
- *
- * <p>Every mutation (PUT or DELETE) is written here before being
- * applied to the storage engine. On restart, unconfirmed entries
- * are replayed to bring the engine back to a consistent state.
- *
- * <p>Write order that must always be followed:
- * <pre>
- * 1. wal.append()   - write to WAL file
- * 2. wal.sync()     - fsync to disk
- * 3. index.put()    - update in-memory index
- * 4. engine.put()   - write to storage engine
- * </pre>
- *
- * <p>File format - each record is length-prefixed so the reader
- * always knows exactly how many bytes to read for one entry:
- * <pre>
- * [payloadLength(4)][seq(8)][op(1)][keyLen(4)][key][valLen(4)][value][timestamp(8)][crc32(4)]
- *  └─── 4 bytes ───└──────────────── payloadLength bytes ──────────────────────────────────┘
- * </pre>
- *
- * <p>Recovery behaviour:
- * <ul>
- *   <li>Truncated entry (crash mid-write) - stop here, entry was never complete</li>
- *   <li>CRC mismatch (corruption) - stop here, do not replay corrupt data</li>
- *   <li>Clean EOF - normal end of file</li>
- * </ul>
- *
- * <p>Thread safety: all public methods are synchronized on {@code this}.
- */
 public class WAL implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(WAL.class);
-
-    /**
-     * Maximum allowed payload size in bytes.
-     * Protects against corrupt length values causing huge allocations.
-     * Set to 100MB - no single WAL entry should ever be this large.
-     */
-    private static final int MAX_PAYLOAD_SIZE = 100 * 1024 * 1024;
+    private static final long MAX_BATCH_SIZE = 100 * 1024 * 1024;
 
     private final Path walPath;
     private final Path checkpointPath;
     private final FileChannel channel;
-    private final AtomicLong sequenceNumber;
+    private final String localNodeId;
     private volatile boolean closed = false;
+    private int detectedVersion = WALSerializer.WAL_VERSION;
+
+    private final List<WALEntry> entriesCache = new ArrayList<>();
+    private final Map<String, Long> lastSeenPerSource = new HashMap<>();
 
     /**
-     * Open or create a WAL file at the given path.
-     *
-     * <p>If the file already exists, reads all entries to restore
-     * the sequence number to where it left off. This ensures that
-     * after a restart, new entries continue from the correct sequence
-     * number rather than restarting from 1.
-     *
-     * @param walPath path to the WAL file (not a directory)
-     * @throws WALException if the directory cannot be created,
-     *                      or if the file cannot be opened
+     * Default constructor for single-node / test usage.
+     * Uses "local" as the default nodeId.
      */
     public WAL(Path walPath) throws WALException {
+        this(walPath, "local");
+    }
+
+    /**
+     * Constructor with explicit nodeId for replication mode.
+     */
+    public WAL(Path walPath, String localNodeId) throws WALException {
         this.walPath = walPath;
         this.checkpointPath = walPath.resolveSibling("checkpoint");
+        this.localNodeId = localNodeId;
 
         try {
             Files.createDirectories(walPath.getParent());
@@ -89,206 +59,209 @@ public class WAL implements AutoCloseable {
                 StandardOpenOption.READ
             );
 
-            // Restore sequence number from existing entries
-            List<WALEntry> existing = readAll();
-            long lastSeq = existing.isEmpty() ? 0L :
-                existing.get(existing.size() - 1).sequenceNumber();
-            this.sequenceNumber = new AtomicLong(lastSeq);
+            if (channel.size() == 0) {
+                writeV3Header();
+            } else {
+                validateHeader();
+            }
 
-            logger.info("WAL opened at: {} with {} existing entries, last seq: {}",
-                walPath, existing.size(), lastSeq);
+            readAll();
+
+            logger.info("WAL opened at: {} localNodeId={} entries={} sources={}",
+                walPath, localNodeId, entriesCache.size(), lastSeenPerSource.size());
 
         } catch (IOException e) {
             throw new WALException("Failed to open WAL at: " + walPath, e);
         }
     }
 
-    /**
-     * Append a new entry to the WAL file.
-     *
-     * <p>Sequence number assignment and file write are inside one
-     * synchronized block. This prevents two threads from:
-     * <ul>
-     *   <li>Getting the same sequence number</li>
-     *   <li>Writing entries out of sequence order in the file</li>
-     * </ul>
-     *
-     * <p>If the file write fails, the sequence number is rolled back
-     * so recovery does not see a gap in the sequence.
-     *
-     * <p>Note: this method does not call {@link #sync()}. The caller
-     * must call sync() after append() to guarantee durability.
-     *
-     * @param operation the operation type (PUT or DELETE)
-     * @param key       the key, must not be null or empty
-     * @param value     the value bytes for PUT, empty array for DELETE
-     * @return the sequence number assigned to this entry
-     * @throws WALException if the WAL is closed or the write fails
-     */
+    private void writeV3Header() throws IOException {
+        byte[] headerBytes = WALSerializer.writeFileHeader();
+        channel.position(0);
+        channel.write(ByteBuffer.wrap(headerBytes));
+        channel.force(true);
+    }
+
+    private void validateHeader() throws WALException {
+        try {
+            channel.position(0);
+            ByteBuffer headerBuf = ByteBuffer.allocate(WALSerializer.getFileHeaderSize());
+            int read = 0;
+            while (read < headerBuf.capacity()) {
+                int n = channel.read(headerBuf);
+                if (n == -1) break;
+                if (n == 0) continue;
+                read += n;
+            }
+            if (read < headerBuf.capacity()) {
+                throw new WALException("Invalid or missing WAL header");
+            }
+            headerBuf.flip();
+            if (!WALSerializer.validateFileHeader(headerBuf)) {
+                throw new WALException("Invalid or missing WAL header");
+            }
+            // Rewind to read the version byte for deserializer dispatch
+            headerBuf.position(0);
+            this.detectedVersion = WALSerializer.readFileVersion(headerBuf);
+        } catch (WALException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new WALException("Failed to validate WAL header", e);
+        }
+    }
+
     public synchronized long append(OperationType operation,
                                     String key,
                                     byte[] value) throws WALException {
         checkNotClosed();
 
-        long seq = sequenceNumber.incrementAndGet();
-
+        long seq = getNextSequence();
         WALEntry entry = new WALEntry(
             seq,
             operation,
             key,
             value,
-            System.nanoTime()
+            System.nanoTime(),
+            localNodeId
         );
 
-        byte[] serialized = WALSerializer.serialize(entry);
-        ByteBuffer buffer = ByteBuffer.wrap(serialized);
-
-        try {
-            channel.position(channel.size());
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
-            }
-        } catch (IOException e) {
-            // Roll back so recovery does not see a sequence gap
-            sequenceNumber.decrementAndGet();
-            throw new WALException("Failed to append entry for key: " + key, e);
-        }
-
+        appendBatch(List.of(entry));
         return seq;
     }
 
-    /**
-     * Force all written bytes to physical storage (fsync).
-     *
-     * <p>Must be called after every {@link #append} or batch of appends
-     * to guarantee durability. Without this, a power loss can discard
-     * entries that are still in the OS page cache.
-     *
-     * <p>Passing {@code true} to {@link FileChannel#force} also syncs
-     * file metadata (size, modification time) not just data.
-     *
-     * @throws WALException if the WAL is closed or fsync fails
-     */
+    public synchronized void appendBatch(List<WALEntry> entries) throws WALException {
+        checkNotClosed();
+        if (entries == null || entries.isEmpty()) return;
+
+        // --- Duplicate / overlap trimming -----------------------------------
+        // Find how many leading entries are already applied so we can skip
+        // them instead of throwing a monotonicity error on re-delivery.
+        String sourceId   = entries.get(0).sourceNodeId();
+        long   walLastSeq = lastSeenPerSource.getOrDefault(sourceId, 0L);
+        long   batchFirst = entries.get(0).sequenceNumber();
+
+        if (batchFirst <= walLastSeq) {
+            long overlap = walLastSeq - batchFirst + 1;
+            if (overlap >= entries.size()) {
+                // Entire batch already applied — silently ignore (idempotent).
+                logger.debug("DUPLICATE_BATCH source={} batchFirst={} walLast={} — skipped",
+                        sourceId, batchFirst, walLastSeq);
+                return;
+            }
+            // Partial overlap — trim the already-applied prefix.
+            entries = entries.subList((int) overlap, entries.size());
+            logger.debug("PARTIAL_OVERLAP source={} trimmed {} entries, resuming seq={}",
+                    sourceId, overlap, entries.get(0).sequenceNumber());
+        }
+
+        // --- Monotonicity check on the (trimmed) batch ----------------------
+        Map<String, Long> tempLastSeen = new HashMap<>(lastSeenPerSource);
+        for (WALEntry entry : entries) {
+            String src     = entry.sourceNodeId();
+            long   lastSeq = tempLastSeen.getOrDefault(src, 0L);
+            if (entry.sequenceNumber() != lastSeq + 1) {
+                throw new IllegalArgumentException(
+                    "Monotonicity violation for " + src +
+                    ": expected " + (lastSeq + 1) +
+                    ", got " + entry.sequenceNumber()
+                );
+            }
+            tempLastSeen.put(src, entry.sequenceNumber());
+        }
+
+        // --- Persist --------------------------------------------------------
+        byte[] batch = WALSerializer.serializeBatch(entries);
+        try {
+            channel.position(channel.size());
+            channel.write(ByteBuffer.wrap(batch));
+            channel.force(true);
+        } catch (IOException e) {
+            throw new WALException("Failed to write batch", e);
+        }
+
+        for (WALEntry entry : entries) {
+            entriesCache.add(entry);
+            lastSeenPerSource.put(entry.sourceNodeId(), entry.sequenceNumber());
+        }
+
+        logger.debug("Appended batch of {} entries, lastSeenPerSource={}",
+                entries.size(), lastSeenPerSource);
+    }
+
+    private long getNextSequence() {
+        return lastSeenPerSource.getOrDefault(localNodeId, 0L) + 1;
+    }
+
     public synchronized void sync() throws WALException {
         checkNotClosed();
         try {
             channel.force(true);
         } catch (IOException e) {
-            throw new WALException("Failed to sync WAL to disk", e);
+            throw new WALException("Failed to sync WAL", e);
         }
     }
 
-    /**
-     * Read all valid entries from the WAL file starting from the beginning.
-     *
-     * <p>Uses length-prefixed parsing:
-     * <ol>
-     *   <li>Read 4 bytes → payload length</li>
-     *   <li>Read exactly that many bytes → one complete entry</li>
-     *   <li>Deserialize and verify CRC32</li>
-     *   <li>Repeat until EOF or error</li>
-     * </ol>
-     *
-     * <p>Stops and returns what was collected so far on:
-     * <ul>
-     *   <li>Clean EOF - normal case</li>
-     *   <li>Truncated length prefix - crash during write header</li>
-     *   <li>Truncated payload - crash during write body</li>
-     *   <li>Invalid payload size - corrupt length field</li>
-     *   <li>CRC mismatch - corrupt payload bytes</li>
-     * </ul>
-     *
-     * <p>Stopping at the first corrupt entry is safe because entries
-     * after a corruption point cannot be trusted.
-     *
-     * @return all valid entries in sequence order, never null
-     * @throws WALException if an I/O error occurs reading the file
-     */
     public synchronized List<WALEntry> readAll() throws WALException {
-        List<WALEntry> entries = new ArrayList<>();
+        entriesCache.clear();
+        lastSeenPerSource.clear();
 
         try {
-            channel.position(0);
-            ByteBuffer lengthBuf = ByteBuffer.allocate(4);
+            channel.position(WALSerializer.getFileHeaderSize());
 
             while (true) {
-                // Step 1 - read the 4-byte length prefix
-                lengthBuf.clear();
-                int bytesRead = channel.read(lengthBuf);
-
-                if (bytesRead == -1 || bytesRead == 0) {
-                    break; // clean EOF
-                }
-
-                if (bytesRead < 4) {
-                    logger.warn("Truncated length prefix - stopping recovery. " +
-                        "Entries recovered: {}", entries.size());
-                    break;
-                }
+                ByteBuffer lengthBuf = ByteBuffer.allocate(WALSerializer.getBatchHeaderSize());
+                int n = channel.read(lengthBuf);
+                if (n < 4) break;
 
                 lengthBuf.flip();
                 int payloadSize = lengthBuf.getInt();
 
-                // Guard against corrupt length values
-                if (payloadSize <= 0 || payloadSize > MAX_PAYLOAD_SIZE) {
-                    logger.warn("Invalid payload size {} at entry {} - " +
-                        "WAL may be corrupt", payloadSize, entries.size());
+                if (payloadSize <= 0 || payloadSize > MAX_BATCH_SIZE) break;
+
+                byte[] payloadBytes = new byte[payloadSize];
+                ByteBuffer payloadBuf = ByteBuffer.wrap(payloadBytes);
+                int payloadRead = 0;
+                while (payloadRead < payloadSize) {
+                    n = channel.read(payloadBuf);
+                    if (n == -1) break;
+                    if (n == 0) continue;
+                    payloadRead += n;
+                }
+                if (payloadRead < payloadSize) break;
+
+                ByteBuffer crcBuf = ByteBuffer.allocate(WALSerializer.getBatchCrcSize());
+                if (channel.read(crcBuf) < 4) break;
+                crcBuf.flip();
+                int storedCrc = crcBuf.getInt();
+
+                CRC32 crc = new CRC32();
+                crc.update(payloadBytes);
+                if ((int) crc.getValue() != storedCrc) {
+                    logger.warn("Batch CRC mismatch at entry {} - stopping recovery",
+                        entriesCache.size());
                     break;
                 }
 
-                // Step 2 - read exactly payloadSize bytes
-                ByteBuffer payloadBuf = ByteBuffer.allocate(payloadSize);
-                int payloadRead = channel.read(payloadBuf);
-
-                if (payloadRead < payloadSize) {
-                    logger.warn("Truncated payload at entry {} - " +
-                        "crash during write. Entries recovered: {}",
-                        entries.size(), entries.size());
-                    break;
-                }
-
-                // Step 3 - reconstruct full record and deserialize
-                byte[] fullRecord = new byte[4 + payloadSize];
-                lengthBuf.rewind();
-                lengthBuf.get(fullRecord, 0, 4);
-                payloadBuf.flip();
-                payloadBuf.get(fullRecord, 4, payloadSize);
-
-                try {
-                    WALEntry entry = WALSerializer.deserialize(fullRecord);
-                    entries.add(entry);
-                } catch (WALException e) {
-                    logger.warn("CRC mismatch at entry {} - stopping recovery: {}",
-                        entries.size(), e.getMessage());
-                    break;
+                List<WALEntry> batch = WALSerializer.deserializePayload(payloadBytes, detectedVersion);
+                for (WALEntry entry : batch) {
+                    entriesCache.add(entry);
+                    lastSeenPerSource.merge(entry.sourceNodeId(), entry.sequenceNumber(),
+                        Math::max);
                 }
             }
-
         } catch (IOException e) {
-            throw new WALException("Failed to read WAL at: " + walPath, e);
+            throw new WALException("Failed to read WAL", e);
         }
 
-        return entries;
+        logger.info("WAL recovery complete: {} entries, {} sources, lastSeenPerSource={}",
+            entriesCache.size(), lastSeenPerSource.size(), lastSeenPerSource);
+
+        return Collections.unmodifiableList(entriesCache);
     }
 
-    /**
-     * Read all entries with sequence number at or above {@code fromSequence}.
-     *
-     * <p>Used by the sync worker to find entries not yet applied
-     * to a secondary engine. The sync worker persists its own
-     * checkpoint so it knows which sequence to resume from after restart.
-     *
-     * <p>This method reads the entire file then filters. For large WAL files
-     * a future optimisation would seek directly to the target sequence.
-     *
-     * @param fromSequence the sequence number to start from (inclusive)
-     * @return entries from that sequence number onward, never null
-     * @throws WALException if reading fails
-     */
-    public synchronized List<WALEntry> readFrom(long fromSequence)
-            throws WALException {
+    public synchronized List<WALEntry> readFrom(long fromSequence) {
         List<WALEntry> result = new ArrayList<>();
-        for (WALEntry entry : readAll()) {
+        for (WALEntry entry : entriesCache) {
             if (entry.sequenceNumber() >= fromSequence) {
                 result.add(entry);
             }
@@ -297,22 +270,62 @@ public class WAL implements AutoCloseable {
     }
 
     /**
-     * Write a checkpoint marker to disk recording that all entries
-     * up to and including {@code confirmedSequence} have been safely
-     * applied to the primary storage engine.
+     * Stream the post-checkpoint WAL entries to a chunk consumer in batches
+     * of at most {@code chunkSize}. Bounded memory usage — the entire backlog
+     * is never materialized into a single list.
      *
-     * <p>On next startup, {@link #readCheckpoint()} returns this value
-     * so recovery only replays entries after this point rather than
-     * replaying the entire WAL from the beginning.
+     * <p>This is intended for rehydration paths that must process large WAL
+     * backlogs without spiking heap usage.
      *
-     * <p>Uses atomic write (write to temp file then rename) to ensure
-     * the checkpoint file is never partially written. A crash between
-     * write and rename leaves the old checkpoint file intact.
+     * <p>If {@code fromSequence < 0}, the iteration starts at sequence 0.
+     * The consumer may be invoked 0..N times with the empty list — implementations
+     * must tolerate an empty final invocation if they want to know the boundary.
      *
-     * @param confirmedSequence the last sequence number confirmed applied
-     * @throws WALException if the checkpoint file cannot be written
+     * <p>Order matches {@link #readFrom(long)} (cache iteration order).
+     *
+     * @param fromSequence  first sequence number to include (inclusive)
+     * @param chunkSize     maximum entries per chunk (≥ 1)
+     * @param consumer      invoked once per non-empty chunk; never receives null
+     * @return number of entries delivered in total
      */
-    public void markCheckpoint(long confirmedSequence) throws WALException {
+    public synchronized long drainFrom(long fromSequence,
+                                       int chunkSize,
+                                       java.util.function.Consumer<List<WALEntry>> consumer) {
+        if (chunkSize < 1) {
+            throw new IllegalArgumentException("chunkSize must be >= 1, got " + chunkSize);
+        }
+        long delivered = 0;
+        List<WALEntry> chunk = new ArrayList<>(chunkSize);
+        for (WALEntry entry : entriesCache) {
+            if (entry.sequenceNumber() < fromSequence) continue;
+            chunk.add(entry);
+            if (chunk.size() >= chunkSize) {
+                consumer.accept(chunk);
+                delivered += chunk.size();
+                chunk = new ArrayList<>(chunkSize);
+            }
+        }
+        if (!chunk.isEmpty()) {
+            consumer.accept(chunk);
+            delivered += chunk.size();
+        }
+        return delivered;
+    }
+
+    public synchronized List<WALEntry> readRange(String sourceId,
+                                                  long fromSeq,
+                                                  int limit) {
+        List<WALEntry> result = new ArrayList<>(limit);
+        for (WALEntry entry : entriesCache) {
+            if (!entry.sourceNodeId().equals(sourceId)) continue;
+            if (entry.sequenceNumber() < fromSeq) continue;
+            result.add(entry);
+            if (result.size() == limit) break;
+        }
+        return result;
+    }
+
+    public synchronized void markCheckpoint(long confirmedSequence) throws WALException {
         try {
             Path tmp = checkpointPath.resolveSibling("checkpoint.tmp");
             Files.writeString(tmp, String.valueOf(confirmedSequence));
@@ -323,71 +336,59 @@ public class WAL implements AutoCloseable {
         }
     }
 
-    /**
-     * Read the last confirmed checkpoint sequence number from disk.
-     *
-     * <p>Returns {@code 0} if no checkpoint file exists, which means
-     * this is either a first-ever startup or the checkpoint was never
-     * written. In that case recovery replays from the beginning of the WAL.
-     *
-     * @return last checkpointed sequence number, or {@code 0} if none exists
-     */
-    public long readCheckpoint() {
+    public synchronized long readCheckpoint() {
         try {
             if (Files.exists(checkpointPath)) {
-                String content = Files.readString(checkpointPath).trim();
-                return Long.parseLong(content);
+                return Long.parseLong(Files.readString(checkpointPath).trim());
             }
-        } catch (IOException e) {
-            logger.warn("Could not read checkpoint file at: {} - starting from 0",
-                checkpointPath, e);
-        } catch (NumberFormatException e) {
-            logger.warn("Corrupt checkpoint file at: {} - starting from 0",
-                checkpointPath, e);
+        } catch (IOException | NumberFormatException e) {
+            logger.warn("Could not read checkpoint: {}", e.getMessage());
         }
         return 0L;
     }
 
-    /**
-     * Get the sequence number of the last entry appended to this WAL.
-     * Returns {@code 0} if nothing has been appended yet.
-     *
-     * @return current sequence number
-     */
-    public long getCurrentSequence() {
-        return sequenceNumber.get();
+    public synchronized long getCurrentSequence() {
+        return lastSeenPerSource.getOrDefault(localNodeId, 0L);
+    }
+
+    public synchronized long getCurrentSequence(String sourceId) {
+        return lastSeenPerSource.getOrDefault(sourceId, 0L);
+    }
+
+    public Path getWalPath() {
+        return walPath;
     }
 
     /**
-     * Flush pending writes to disk and close the file channel.
+     * Returns the sequence number of the oldest entry still retained in the
+     * WAL cache. This is the floor for safe WAL reads — entries below this
+     * sequence may have been truncated.
      *
-     * <p>Idempotent - safe to call multiple times. Second and subsequent
-     * calls return immediately without doing anything.
+     * <p>Used by the WAL truncator to determine safe truncation boundaries.
+     * Returns {@code 0L} when the WAL cache is empty.
      *
-     * @throws WALException if the final sync or channel close fails
+     * @return the minimum sequence number in the cache, or 0 if cache is empty
      */
+    public synchronized long minAvailableSeq() {
+        if (entriesCache.isEmpty()) return 0L;
+        return entriesCache.get(0).sequenceNumber();
+    }
+
     @Override
     public synchronized void close() throws WALException {
-        if (closed) {
-            return;
-        }
+        if (closed) return;
         try {
             channel.force(true);
             channel.close();
             closed = true;
-            logger.info("WAL closed at: {}", walPath);
+            entriesCache.clear();
+            logger.info("WAL closed");
         } catch (IOException e) {
-            throw new WALException("Failed to close WAL at: " + walPath, e);
+            throw new WALException("Failed to close WAL", e);
         }
     }
 
-    /**
-     * Throws {@link WALException} if this WAL has been closed.
-     * Called at the start of every public method that requires an open WAL.
-     */
     private void checkNotClosed() {
-        if (closed) {
-            throw new WALException("WAL is closed: " + walPath);
-        }
+        if (closed) throw new WALException("WAL is closed");
     }
 }

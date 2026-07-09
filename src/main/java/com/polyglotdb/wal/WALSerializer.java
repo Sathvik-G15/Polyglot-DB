@@ -3,164 +3,178 @@ package com.polyglotdb.wal;
 import com.polyglotdb.core.OperationType;
 
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.CRC32;
 
-/**
- * Serializes and deserializes {@link WALEntry} objects to and from bytes.
- *
- * <p>Wire format (length-prefixed):
- * <pre>
- * [payloadLength(4)][seq(8)][op(1)][keyLen(4)][key][valLen(4)][value][timestamp(8)][crc32(4)]
- *  └─── 4 bytes ───└──────────────── payloadLength bytes ──────────────────────────────────┘
- * </pre>
- *
- * <p>The leading 4-byte length field tells the reader exactly how many
- * bytes to read for one complete entry. Without this, the reader cannot
- * find entry boundaries in the file.
- *
- * <p>CRC32 is calculated over all payload bytes except the crc field itself,
- * used to detect corruption on read.
- */
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 public class WALSerializer {
 
-    /**
-     * Payload size in bytes for fixed fields only.
-     * seq(8) + op(1) + keyLen(4) + valLen(4) + timestamp(8) + crc(4) = 29
-     */
-    private static final int FIXED_PAYLOAD_SIZE = 8 + 1 + 4 + 4 + 8 + 4;
+    static final int WAL_MAGIC = 0x57414C47;
+    static final byte WAL_VERSION = 3;
+    static final int FILE_HEADER_SIZE = 8;
+    static final int BATCH_LENGTH_SIZE = 4;
+    static final int BATCH_CRC_SIZE = 4;
 
-    /**
-     * Size of the length prefix field in bytes.
-     */
-    private static final int LENGTH_PREFIX_SIZE = 4;
-
-    /**
-     * Private constructor - utility class, not meant to be instantiated.
-     */
     private WALSerializer() {}
 
-    /**
-     * Serialize a WAL entry to bytes with a length prefix.
-     *
-     * <p>Format:
-     * <pre>
-     * [payloadLength(4)][seq(8)][op(1)][keyLen(4)][key][valLen(4)][value][timestamp(8)][crc32(4)]
-     * </pre>
-     *
-     * @param entry the entry to serialize
-     * @return the serialized bytes including the length prefix
-     */
-    public static byte[] serialize(WALEntry entry) {
-        byte[] keyBytes = entry.key().getBytes(StandardCharsets.UTF_8);
-        byte[] valueBytes = entry.value();
+    public static byte[] serializeBatch(List<WALEntry> entries) {
+        int payloadSize = calculatePayloadSize(entries);
+        int totalSize = BATCH_LENGTH_SIZE + payloadSize + BATCH_CRC_SIZE;
 
-        // payload = everything after the 4-byte length prefix
-        int payloadSize = FIXED_PAYLOAD_SIZE + keyBytes.length + valueBytes.length;
+        ByteBuffer buf = ByteBuffer.allocate(totalSize);
+        buf.putInt(payloadSize);
 
-        // total = length prefix + payload
-        ByteBuffer buffer = ByteBuffer.allocate(LENGTH_PREFIX_SIZE + payloadSize);
-
-        // Write length prefix
-        buffer.putInt(payloadSize);
-
-        // Remember where payload starts for CRC calculation
-        int payloadStart = buffer.position();
-
-        // Write payload fields
-        buffer.putLong(entry.sequenceNumber());
-        buffer.put(entry.operation().getCode());
-        buffer.putInt(keyBytes.length);
-        buffer.put(keyBytes);
-        buffer.putInt(valueBytes.length);
-        buffer.put(valueBytes);
-        buffer.putLong(entry.timestampNanos());
-
-        // CRC over payload bytes excluding the crc field itself (last 4 bytes)
-        int positionBeforeCrc = buffer.position();
-        int crcDataLength = positionBeforeCrc - payloadStart;
-
-        byte[] crcData = new byte[crcDataLength];
-        buffer.position(payloadStart);
-        buffer.get(crcData);
-
-        CRC32 crc = new CRC32();
-        crc.update(crcData);
-
-        // Write CRC at end
-        buffer.position(positionBeforeCrc);
-        buffer.putInt((int) crc.getValue());
-
-        return buffer.array();
-    }
-
-    /**
-     * Deserialize bytes to a WAL entry.
-     *
-     * <p>Expects the full record including the 4-byte length prefix.
-     * Verifies CRC32 before returning. Throws if data is corrupt.
-     *
-     * @param data the full serialized record bytes
-     * @return the deserialized entry
-     * @throws WALException if CRC verification fails
-     */
-    public static WALEntry deserialize(byte[] data) {
-        ByteBuffer buffer = ByteBuffer.wrap(data);
-
-        // Read and skip length prefix - caller already used it to read this many bytes
-        int payloadSize = buffer.getInt();
-        int payloadStart = buffer.position();
-
-        // Read fields
-        long sequenceNumber = buffer.getLong();
-        OperationType operation = OperationType.fromCode(buffer.get());
-
-        int keyLen = buffer.getInt();
-        byte[] keyBytes = new byte[keyLen];
-        buffer.get(keyBytes);
-        String key = new String(keyBytes, StandardCharsets.UTF_8);
-
-        int valueLen = buffer.getInt();
-        byte[] value = new byte[valueLen];
-        buffer.get(value);
-
-        long timestamp = buffer.getLong();
-
-        // Read expected CRC
-        int expectedCrc = buffer.getInt();
-
-        // Recalculate CRC over payload minus the crc field itself
-        int crcDataLength = payloadSize - 4;
-        byte[] crcData = new byte[crcDataLength];
-        System.arraycopy(data, payloadStart, crcData, 0, crcDataLength);
-
-        CRC32 crc = new CRC32();
-        crc.update(crcData);
-        int actualCrc = (int) crc.getValue();
-
-        if (expectedCrc != actualCrc) {
-            throw new WALException(
-                "CRC mismatch - data is corrupt. Expected: "
-                + expectedCrc + ", actual: " + actualCrc
-            );
+        buf.putInt(entries.size());
+        for (WALEntry e : entries) {
+            serializeEntry(e, buf);
         }
 
-        return new WALEntry(sequenceNumber, operation, key, value, timestamp);
+        CRC32 crc = new CRC32();
+        int payloadStart = BATCH_LENGTH_SIZE;
+        crc.update(buf.array(), payloadStart, payloadSize);
+        buf.putInt(payloadStart + payloadSize, (int) crc.getValue());
+
+        return buf.array();
+    }
+    public static byte[] serializePayloadOnly(List<WALEntry> entries) {
+    int payloadSize = calculatePayloadSize(entries);
+    ByteBuffer buf = ByteBuffer.allocate(payloadSize);
+
+    buf.putInt(entries.size());
+    for (WALEntry e : entries) {
+        serializeEntry(e, buf);
+    }
+
+    return buf.array();
+    }
+
+    private static void serializeEntry(WALEntry e, ByteBuffer buf) {
+        buf.putLong(e.sequenceNumber());
+        byte[] sourceIdBytes = e.sourceNodeId().getBytes(UTF_8);
+        buf.putShort((short) sourceIdBytes.length);
+        buf.put(sourceIdBytes);
+        buf.put(e.operation().getCode());
+        byte[] keyBytes = e.key().getBytes(UTF_8);
+        buf.putInt(keyBytes.length);
+        buf.put(keyBytes);
+        byte[] valueBytes = e.value();
+        buf.putInt(valueBytes.length);
+        buf.put(valueBytes);
+        buf.putLong(e.timestampNanos());
+        buf.putLong(e.leaderEpoch());
+    }
+
+    public static List<WALEntry> deserializePayload(byte[] payloadBytes) {
+        return deserializePayload(payloadBytes, WAL_VERSION);
     }
 
     /**
-     * Calculate the total serialized size of an entry in bytes.
-     * Includes the 4-byte length prefix.
+     * Deserialize WAL entries from a payload, using the specified file format version.
      *
-     * <p>Used by the WAL reader to allocate the correct buffer size
-     * before reading an entry from disk.
-     *
-     * @param entry the entry to measure
-     * @return total byte count including length prefix
+     * @param payloadBytes  raw payload bytes
+     * @param fileVersion   the WAL file format version ({@code 2} or {@code 3}).
+     *                      v3 entries include an extra 8-byte leaderEpoch field per entry.
+     * @return list of deserialized entries
      */
-    public static int getSerializedSize(WALEntry entry) {
-        int keyLen = entry.key().getBytes(StandardCharsets.UTF_8).length;
-        int valueLen = entry.value().length;
-        return LENGTH_PREFIX_SIZE + FIXED_PAYLOAD_SIZE + keyLen + valueLen;
+    public static List<WALEntry> deserializePayload(byte[] payloadBytes, int fileVersion) {
+        ByteBuffer parseBuf = ByteBuffer.wrap(payloadBytes);
+        int entryCount = parseBuf.getInt();
+        List<WALEntry> entries = new ArrayList<>(entryCount);
+
+        for (int i = 0; i < entryCount; i++) {
+            entries.add(deserializeEntry(parseBuf, fileVersion));
+        }
+        return entries;
+    }
+
+    private static WALEntry deserializeEntry(ByteBuffer buf) {
+        return deserializeEntry(buf, WAL_VERSION);
+    }
+
+    private static WALEntry deserializeEntry(ByteBuffer buf, int fileVersion) {
+        long seq = buf.getLong();
+        short sourceIdLen = buf.getShort();
+        byte[] sourceIdBytes = new byte[sourceIdLen];
+        buf.get(sourceIdBytes);
+        String sourceId = new String(sourceIdBytes, UTF_8);
+        OperationType op = OperationType.fromCode(buf.get());
+        int keyLen = buf.getInt();
+        byte[] keyBytes = new byte[keyLen];
+        buf.get(keyBytes);
+        String key = new String(keyBytes, UTF_8);
+        int valueLen = buf.getInt();
+        byte[] valueBytes = new byte[valueLen];
+        buf.get(valueBytes);
+        long timestamp = buf.getLong();
+        long leaderEpoch = (fileVersion >= 3) ? buf.getLong() : WALEntry.DEFAULT_EPOCH;
+        return new WALEntry(seq, op, key, valueBytes, timestamp, sourceId, leaderEpoch);
+    }
+
+    public static int calculatePayloadSize(List<WALEntry> entries) {
+        int size = 4;
+        for (WALEntry e : entries) {
+            size += 8;
+            byte[] sourceIdBytes = e.sourceNodeId().getBytes(UTF_8);
+            size += 2 + sourceIdBytes.length;
+            size += 1;
+            byte[] keyBytes = e.key().getBytes(UTF_8);
+            size += 4 + keyBytes.length;
+            size += 4 + e.value().length;
+            size += 8;
+            size += 8; // leaderEpoch for v3
+        }
+        return size;
+    }
+
+    public static byte[] writeFileHeader() {
+        ByteBuffer buf = ByteBuffer.allocate(FILE_HEADER_SIZE);
+        buf.putInt(WAL_MAGIC);
+        buf.put(WAL_VERSION);
+        buf.put((byte) 0);
+        buf.put((byte) 0);
+        buf.put((byte) 0);
+        return buf.array();
+    }
+
+    public static boolean validateFileHeader(ByteBuffer buf) {
+        if (buf.remaining() < FILE_HEADER_SIZE) return false;
+        int magic = buf.getInt();
+        if (magic != WAL_MAGIC) return false;
+        byte version = buf.get();
+        if (version != WAL_VERSION && version != 2) {
+            // v3 reader accepts v2 files (backward compat); v2 reader rejects v3.
+            throw new WALException("Unsupported WAL version: " + version);
+        }
+        buf.get();
+        buf.get();
+        buf.get();
+        return true;
+    }
+
+    /**
+     * Return the version byte currently encoded in a file header.
+     * Throws if the header is invalid or too short.
+     */
+    public static int readFileVersion(ByteBuffer buf) {
+        if (buf.remaining() < FILE_HEADER_SIZE) {
+            throw new WALException("File header too short");
+        }
+        buf.getInt(); // magic
+        byte version = buf.get();
+        return version;
+    }
+
+    public static int getFileHeaderSize() {
+        return FILE_HEADER_SIZE;
+    }
+
+    public static int getBatchHeaderSize() {
+        return BATCH_LENGTH_SIZE;
+    }
+
+    public static int getBatchCrcSize() {
+        return BATCH_CRC_SIZE;
     }
 }

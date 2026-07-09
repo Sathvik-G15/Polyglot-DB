@@ -1,12 +1,13 @@
 package com.polyglotdb.coordinator;
 
+import com.polyglotdb.core.EngineType;
 import com.polyglotdb.core.StorageEngine;
 import com.polyglotdb.core.StorageException;
 import com.polyglotdb.wal.WALEntry;
 import com.polyglotdb.wal.WALIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -15,43 +16,96 @@ import java.util.Optional;
  * <p>Read flow:
  * <ol>
  *   <li>Check WAL index first - contains most recent unconfirmed writes</li>
- *   <li>If index has a PUT entry - return its value</li>
+ *   <li>If index has a PUT entry - track WAL hit and return its value</li>
  *   <li>If index has a DELETE entry - return null (tombstone)</li>
- *   <li>If index has nothing - fall through to storage engine</li>
+ *   <li>If index has nothing - ask OperationRouter to select an engine</li>
+ *   <li>Try selected engine; if miss, fall back to primary (RocksDB)</li>
  * </ol>
  *
  * <p>This guarantees read-your-writes: a client that just wrote a key
  * will always read back that write, even if the engine has not yet
  * applied it from the WAL.
  *
- * <p>Thread safety: thread safety depends on the injected WALIndex
- * and StorageEngine implementations.
+ * <p>Thread safety: thread safety depends on the injected WALIndex,
+ * StorageEngine, OperationRouter, and WorkloadTracker implementations.
  */
 public class ReadCoordinator {
 
-    private static final Logger logger =
-        LoggerFactory.getLogger(ReadCoordinator.class);
+    private static final Logger logger = LoggerFactory.getLogger(ReadCoordinator.class);
 
     private final WALIndex walIndex;
-    private final StorageEngine engine;
+    private final StorageEngine primaryEngine;
+    private final OperationRouter router;
+    private final WorkloadTracker tracker;
 
     /**
-     * Create a new ReadCoordinator.
+     * Create a new ReadCoordinator with a single primary engine.
+     * No router or tracker - reads go directly to primary.
      *
      * @param walIndex the in-memory index to check first
-     * @param engine   the storage engine to fall back to
+     * @param primaryEngine the primary storage engine (source of truth)
      */
-    public ReadCoordinator(WALIndex walIndex, StorageEngine engine) {
+    public ReadCoordinator(WALIndex walIndex, StorageEngine primaryEngine) {
+        this(walIndex, primaryEngine, null, null);
+    }
+
+    /**
+     * Create a new ReadCoordinator with primary and secondary engines.
+     * Note: secondary engine is accepted for backward compatibility but is
+     * not used in the new router-based routing. Use OperationRouter instead.
+     *
+     * @param walIndex the in-memory index to check first
+     * @param primaryEngine the primary storage engine (source of truth)
+     * @param secondaryEngine ignored (use OperationRouter for routing)
+     */
+    public ReadCoordinator(WALIndex walIndex, StorageEngine primaryEngine, StorageEngine secondaryEngine) {
+        this(walIndex, primaryEngine, null, null);
+    }
+
+    /**
+     * Create a new ReadCoordinator with a read chain.
+     * Note: readChain is accepted for backward compatibility but is not used.
+     * The last engine in the chain becomes the primary for fallback.
+     *
+     * @param walIndex the in-memory index to check first
+     * @param readChain not used - use OperationRouter instead
+     */
+    public ReadCoordinator(WALIndex walIndex, List<StorageEngine> readChain) {
+        this(walIndex, readChain.get(readChain.size() - 1), null, null);
+    }
+
+    /**
+     * Create a new ReadCoordinator with router and tracker for intelligent routing.
+     *
+     * @param walIndex the in-memory index to check first (for read-your-writes)
+     * @param primaryEngine the primary storage engine (source of truth, used for fallback)
+     * @param router the operation router (may be null for simple routing)
+     * @param tracker the workload tracker (may be null if no tracking needed)
+     */
+    public ReadCoordinator(WALIndex walIndex, StorageEngine primaryEngine,
+                           OperationRouter router, WorkloadTracker tracker) {
+        if (walIndex == null) {
+            throw new IllegalArgumentException("walIndex must not be null");
+        }
+        if (primaryEngine == null) {
+            throw new IllegalArgumentException("primaryEngine must not be null");
+        }
         this.walIndex = walIndex;
-        this.engine = engine;
+        this.primaryEngine = primaryEngine;
+        this.router = router;
+        this.tracker = tracker;
     }
 
     /**
      * Read a value with read-your-writes consistency.
      *
-     * <p>Checks the WAL index before the storage engine so that
+     * <p>Checks the WAL index before the router/engines so that
      * writes are immediately visible to subsequent reads in the
      * same session.
+     *
+     * <p>If router is configured, asks it to select an engine.
+     * On miss, falls back to primary. Records metrics for each
+     * engine that was actually called.
      *
      * @param key the key to look up, must not be null
      * @return the value bytes, or {@code null} if the key does not exist
@@ -59,6 +113,11 @@ public class ReadCoordinator {
      * @throws StorageException if the engine read fails
      */
     public byte[] get(String key) throws StorageException {
+        if (tracker != null) {
+            tracker.recordUserRead();
+        }
+
+        long walStart = System.nanoTime();
         Optional<WALEntry> walEntry = walIndex.get(key);
 
         if (walEntry.isPresent()) {
@@ -70,11 +129,53 @@ public class ReadCoordinator {
             }
 
             logger.debug("GET key={} → hit WAL index", key);
+            if (tracker != null) {
+                tracker.recordWALHit(System.nanoTime() - walStart);
+            }
             return entry.value();
         }
 
-        logger.debug("GET key={} → miss WAL index, checking engine", key);
-        return engine.get(key);
+        if (router != null) {
+            return getWithRouter(key);
+        } else {
+            return getWithoutRouter(key);
+        }
+    }
+
+    private byte[] getWithRouter(String key) throws StorageException {
+        StorageEngine selectedEngine = router.selectForRead(key);
+
+        if (selectedEngine != null) {
+            long engineStart = System.nanoTime();
+            byte[] value = selectedEngine.get(key);
+            if (tracker != null) {
+                tracker.recordRead(selectedEngine.getType(),
+                    System.nanoTime() - engineStart, value != null);
+            }
+            if (value != null) {
+                return value;
+            }
+        } else {
+            logger.debug("GET key={} → router returned null, going to primary", key);
+        }
+
+        long primaryStart = System.nanoTime();
+        byte[] value = primaryEngine.get(key);
+        if (tracker != null) {
+            tracker.recordRead(EngineType.LSM_TREE,
+                System.nanoTime() - primaryStart, value != null);
+        }
+        return value;
+    }
+
+    private byte[] getWithoutRouter(String key) throws StorageException {
+        long primaryStart = System.nanoTime();
+        byte[] value = primaryEngine.get(key);
+        if (tracker != null) {
+            tracker.recordRead(EngineType.LSM_TREE,
+                System.nanoTime() - primaryStart, value != null);
+        }
+        return value;
     }
 
     /**

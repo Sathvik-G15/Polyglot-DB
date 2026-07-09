@@ -9,13 +9,13 @@ public enum EngineType {
      * Best for: Writes, bulk inserts
      */
     LSM_TREE,
-    
+
     /**
      * B-Tree based engine (LMDB).
      * Best for: Range scans, ordered reads
      */
     B_TREE,
-    
+
     /**
      * Hash table based engine (Chronicle Map).
      * Best for: Point lookups

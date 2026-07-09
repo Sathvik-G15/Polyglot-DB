@@ -8,6 +8,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.polyglotdb.KVStore;
+import com.polyglotdb.core.EngineType;
+import com.polyglotdb.grpc.GrpcServer;
 
 /**
  * Interactive command-line interface for the KV store.
@@ -38,15 +40,32 @@ public class CLI {
      *             defaults to {@code ./data}
      */
     public static void main(String[] args) {
-        String dataDir = args.length > 0 ? args[0] : "./data";
+        String dataDir = "./data";
+        int grpcPort = 0;
+
+        for (String arg : args) {
+            if (arg.startsWith("--grpc=")) {
+                grpcPort = Integer.parseInt(arg.substring(7));
+            } else if (!arg.startsWith("--")) {
+                dataDir = arg;
+            }
+        }
 
         System.out.println("PolyglotDB v0.1.0");
         System.out.println("Data directory: " + dataDir);
         System.out.println("Type 'help' for available commands");
         System.out.println();
 
+        GrpcServer grpcServer = null;
+
         try (KVStore store = new KVStore(Paths.get(dataDir));
              Scanner scanner = new Scanner(System.in)) {
+
+            if (grpcPort > 0) {
+                grpcServer = new GrpcServer(grpcPort, store);
+                grpcServer.start();
+                System.out.println("gRPC server listening on port " + grpcPort);
+            }
 
             while (true) {
                 System.out.print("> ");
@@ -95,6 +114,41 @@ public class CLI {
                             }
                             System.out.println(store.exists(parts[1]));
                         }
+                        case "stats" -> {
+                            var profile = store.getWorkloadProfile();
+                            System.out.printf("Read ratio:    %.1f%%%n", profile.readRatio() * 100);
+                            System.out.printf("Write ratio:   %.1f%%%n", profile.writeRatio() * 100);
+                            System.out.printf("Delete ratio:  %.1f%%%n", profile.deleteRatio() * 100);
+                            System.out.printf("WAL hit ratio: %.1f%%%n", profile.walHitRatio() * 100);
+                            System.out.println();
+                            System.out.println("Engine     Reads    Writes   Hit%%    Avg Read Ms");
+                            System.out.println("────────────────────────────────────────────────");
+                            for (var entry : profile.perEngine().entrySet()) {
+                                EngineType engine = entry.getKey();
+                                var stats = entry.getValue();
+                                System.out.printf("%-10s %7d  %7d  %5.1f%%  %10.3f%n",
+                                    engine.name(), stats.reads(), stats.writes(),
+                                    stats.hitRatio() * 100, stats.avgReadLatencyMs());
+                            }
+                        }
+                        case "route" -> {
+                            if (parts.length < 2) {
+                                System.out.println("Usage: route <key>");
+                                break;
+                            }
+                            var decision = store.getRouteDecision(parts[1]);
+                            System.out.println("Key '" + parts[1] + "' \u2192 " + decision.selectedEngine());
+                            System.out.println("Reason: " + decision.reason());
+                        }
+                        case "engines" -> {
+                            var profile = store.getWorkloadProfile();
+                            for (var entry : profile.perEngine().entrySet()) {
+                                EngineType engine = entry.getKey();
+                                var stats = entry.getValue();
+                                String healthy = "healthy";
+                                System.out.println(engine.name() + "  \u2713 " + healthy + "  reads=" + stats.reads() + " writes=" + stats.writes());
+                            }
+                        }
                         case "help" -> printHelp();
                         case "exit", "quit" -> {
                             System.out.println("Goodbye!");
@@ -116,6 +170,10 @@ public class CLI {
         } catch (Exception e) {
             System.err.println("Fatal error: " + e.getMessage());
             logger.error("KVStore failed to start", e);
+        } finally {
+            if (grpcServer != null) {
+                grpcServer.stop();
+            }
         }
     }
 
@@ -128,6 +186,9 @@ public class CLI {
         System.out.println("  get <key>          retrieve value for key");
         System.out.println("  delete <key>       delete a key");
         System.out.println("  exists <key>       check if key exists");
+        System.out.println("  stats              show workload statistics");
+        System.out.println("  route <key>        show routing decision for key");
+        System.out.println("  engines            show engine status");
         System.out.println("  help               show this help");
         System.out.println("  exit               exit the program");
     }

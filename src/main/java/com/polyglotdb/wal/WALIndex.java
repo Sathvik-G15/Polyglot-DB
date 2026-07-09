@@ -81,33 +81,29 @@ public class WALIndex {
     /**
      * Add or update an entry in the index.
      *
-     * <p>Uses {@link ConcurrentHashMap#merge} for an atomic
+     * <p>Uses {@link ConcurrentHashMap#compute} for an atomic
      * compare-and-update. If an entry for this key already exists
      * with a higher sequence number, the existing entry is kept.
      * This handles the case where a delayed write arrives after
      * a newer write for the same key has already been indexed.
      *
+     * <p>The exact count is only incremented when a new key is inserted
+     * (not on updates), ensuring {@link #size()} returns an exact count.
+     *
      * @param key   the key this entry targets, must not be null
      * @param entry the WAL entry to index, must not be null
      */
     public void put(String key, WALEntry entry) {
-        boolean[] isNew = {false};
-
-        index.merge(key, entry, (existing, incoming) -> {
-            if (incoming.sequenceNumber() > existing.sequenceNumber()) {
-                return incoming; // newer wins
+        index.compute(key, (k, existing) -> {
+            if (existing == null) {
+                exactCount.incrementAndGet();
+                return entry;
             }
-            return existing; // keep existing if newer or equal
+            if (entry.sequenceNumber() > existing.sequenceNumber()) {
+                return entry;
+            }
+            return existing;
         });
-
-        // Track whether this was a new key insertion
-        // We check after merge by comparing - if the stored value matches
-        // our entry's sequence number exactly, we inserted or updated
-        WALEntry stored = index.get(key);
-        if (stored != null && stored.sequenceNumber() == entry.sequenceNumber()) {
-            // This is an approximation - close enough for capacity warning
-            exactCount.set(index.size());
-        }
 
         if (exactCount.get() > maxEntries) {
             logger.warn(
@@ -182,20 +178,13 @@ public class WALIndex {
      *                                engine has confirmed applied and fsynced
      */
     public void evictUpToSequence(long confirmedEngineSequence) {
-        int before = index.size();
-
-        index.entrySet().removeIf(e ->
-            e.getValue().sequenceNumber() <= confirmedEngineSequence
-        );
-
-        int after = index.size();
-        int evicted = before - after;
-
-        if (evicted > 0) {
-            exactCount.set(after);
-            logger.debug("Evicted {} entries confirmed up to seq {}",
-                evicted, confirmedEngineSequence);
-        }
+        index.entrySet().removeIf(e -> {
+            if (e.getValue().sequenceNumber() <= confirmedEngineSequence) {
+                exactCount.decrementAndGet();
+                return true;
+            }
+            return false;
+        });
     }
 
     /**
