@@ -95,6 +95,11 @@ public class WriteCoordinator {
 
     private SecondaryOverflowJournal secondaryOverflowJournal;
 
+    private final java.util.concurrent.atomic.AtomicLong consecutiveCommitFailures =
+            new java.util.concurrent.atomic.AtomicLong(0);
+    private volatile boolean throttleEnabled = false;
+    private volatile long lastThrottleWarningAt = 0L;
+
     public WriteCoordinator(WAL wal, WALIndex walIndex, StorageEngine engine) {
         this(wal, walIndex, engine, null, null, null, null, null);
     }
@@ -188,7 +193,7 @@ public class WriteCoordinator {
         }
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT) {
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled) {
                 try {
                     seq = wal.appendAsync(OperationType.PUT,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -285,7 +290,7 @@ public class WriteCoordinator {
         }
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT) {
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled) {
                 try {
                     seq = wal.appendAsync(OperationType.DELETE,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -375,13 +380,21 @@ public class WriteCoordinator {
         if (primaryEngine instanceof com.polyglotdb.engine.EnginePersistenceContract epc) {
             try {
                 epc.commitAndBumpSeq(seq);
+                if (throttleEnabled) {
+                    throttleEnabled = false;
+                    consecutiveCommitFailures.set(0);
+                    logger.info("Engine commit succeeded after {} failures — throttle released",
+                            consecutiveCommitFailures.get());
+                }
             } catch (com.polyglotdb.core.StorageException e) {
-                // Engine commit failed — DO NOT evict; the WAL holds the
-                // truth and recovery will reconcile. Surface for logs;
-                // callers will likely observe an obvious failure on a
-                // subsequent read.
-                logger.warn("commitAndBumpSeq({}) failed: {} — leaving WALIndex untouched",
-                        seq, e.getMessage());
+                consecutiveCommitFailures.incrementAndGet();
+                throttleEnabled = true;
+                long now = System.nanoTime();
+                if (now - lastThrottleWarningAt > java.util.concurrent.TimeUnit.SECONDS.toNanos(1)) {
+                    logger.warn("Engine commitAndBumpSeq({}) failed (consecutive={}): {} — engaging per-write fsync throttle",
+                            seq, consecutiveCommitFailures.get(), e.getMessage());
+                    lastThrottleWarningAt = now;
+                }
                 return;
             }
         }
