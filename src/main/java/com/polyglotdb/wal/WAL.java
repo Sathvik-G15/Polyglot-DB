@@ -324,25 +324,19 @@ public class WAL implements AutoCloseable {
         // (inside the persist monitor) and persistence. The pending
         // entry holds an UNSTAMPED WALEntry template; seqs are assigned
         // only when the batch lands in the WAL.
-        GroupCommitWorker worker = groupCommitWorker.get();
-        if (worker == null) {
-            worker = groupCommitWorker.updateAndGet(prev -> {
-                if (prev != null) return prev;
-                GroupCommitWorker created = new GroupCommitWorker(
-                    DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
-                    DEFAULT_GROUP_COMMIT_BATCH_SIZE);
-                created.start();
-                return created;
-            });
-            // Race: another thread may have created first; if so, close ours.
-            if (groupCommitWorker.get() != worker) {
-                worker.shutdown();
-            }
-        }
+        GroupCommitWorker mine = new GroupCommitWorker(
+                DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
+                DEFAULT_GROUP_COMMIT_BATCH_SIZE);
+        mine.start();
+        GroupCommitWorker theirs = groupCommitWorker.getAndSet(mine);
         GroupCommitWorker.PendingTemplate template =
             new GroupCommitWorker.PendingTemplate(
                 operation, origin, key, value, leaderEpoch);
-        return worker.enqueue(template);
+        if (theirs != null) {
+            mine.shutdown();
+            return theirs.enqueue(template);
+        }
+        return mine.enqueue(template);
     }
 
     /**
