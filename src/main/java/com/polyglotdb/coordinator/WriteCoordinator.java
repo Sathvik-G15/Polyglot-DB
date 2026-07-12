@@ -9,6 +9,8 @@ import com.polyglotdb.wal.WAL;
 import com.polyglotdb.wal.WALEntry;
 import com.polyglotdb.wal.WALException;
 import com.polyglotdb.wal.WALIndex;
+import com.polyglotdb.wal.WalMode;
+import com.polyglotdb.wal.WalModeSelector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -79,6 +81,18 @@ public class WriteCoordinator {
     private final OperationRouter router;
     private final WorkloadTracker tracker;
 
+    /**
+     * Source-node id stamped on every entry the local {@code WriteCoordinator}
+     * writes into its {@code walIndex} AND on disk in the WAL. Mirrors
+     * {@link WAL#localNodeId()} so the in-memory index and durable log
+     * carry the same identity — a hybrid-mode cluster node no longer hardcodes
+     * {@code "local"} in the index, which previously broke source-aware
+     * fence enforcement after a restart.
+     */
+    private final String localNodeId;
+
+    private volatile WalModeSelector modeSelector;
+
     public WriteCoordinator(WAL wal, WALIndex walIndex, StorageEngine engine) {
         this(wal, walIndex, engine, null, null, null, null, null);
     }
@@ -128,6 +142,7 @@ public class WriteCoordinator {
         this.hashCache = hashCache;
         this.router = router;
         this.tracker = tracker;
+        this.localNodeId = (wal != null) ? wal.localNodeId() : "local";
     }
 
     /**
@@ -170,8 +185,25 @@ public class WriteCoordinator {
             throw new StorageException("Replication lag exceeded, backpressure active");
         }
         try {
-            long seq = wal.append(OperationType.PUT, key, value);
-            wal.sync();
+            long seq;
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT) {
+                try {
+                    seq = wal.appendAsync(OperationType.PUT,
+                            com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
+                            key, value, leaderEpoch).get();
+                } catch (java.util.concurrent.ExecutionException | java.lang.InterruptedException e) {
+                    if (e instanceof java.lang.InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new StorageException("WAL append failed",
+                            e instanceof java.util.concurrent.ExecutionException ? e.getCause() : e);
+                }
+            } else {
+                seq = wal.append(OperationType.PUT,
+                        com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
+                        key, value, leaderEpoch);
+                wal.sync();
+            }
 
             WALEntry entry = new WALEntry(
                     seq,
@@ -179,7 +211,7 @@ public class WriteCoordinator {
                     key,
                     value,
                     System.nanoTime(),
-                    "local",
+                    localNodeId,
                     leaderEpoch
             );
             walIndex.put(key, entry);
@@ -208,6 +240,12 @@ public class WriteCoordinator {
                 }
             }
 
+            // Eviction protocol: commit the engine durability for this
+            // single seq, then evict any indexed entry with seq <= the
+            // committed seq. Idempotent and bounded in memory growth — see
+            // the durability contract in {@link WALIndex#evictUpToSequence}.
+            commitAndEvictUpTo(seq);
+
             logger.debug("PUT key={} seq={} epoch={}", key, seq, leaderEpoch);
             return seq;
 
@@ -235,8 +273,25 @@ public class WriteCoordinator {
             throw new StorageException("Replication lag exceeded, backpressure active");
         }
         try {
-            long seq = wal.append(OperationType.DELETE, key, new byte[0]);
-            wal.sync();
+            long seq;
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT) {
+                try {
+                    seq = wal.appendAsync(OperationType.DELETE,
+                            com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
+                            key, new byte[0], leaderEpoch).get();
+                } catch (java.util.concurrent.ExecutionException | java.lang.InterruptedException e) {
+                    if (e instanceof java.lang.InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new StorageException("WAL append failed",
+                            e instanceof java.util.concurrent.ExecutionException ? e.getCause() : e);
+                }
+            } else {
+                seq = wal.append(OperationType.DELETE,
+                        com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
+                        key, new byte[0], leaderEpoch);
+                wal.sync();
+            }
 
             WALEntry tombstone = new WALEntry(
                     seq,
@@ -244,7 +299,7 @@ public class WriteCoordinator {
                     key,
                     new byte[0],
                     System.nanoTime(),
-                    "local",
+                    localNodeId,
                     leaderEpoch
             );
             walIndex.put(key, tombstone);
@@ -273,6 +328,9 @@ public class WriteCoordinator {
                 }
             }
 
+            // Same eviction discipline as put().
+            commitAndEvictUpTo(seq);
+
             logger.debug("DELETE key={} seq={} epoch={}", key, seq, leaderEpoch);
             return seq;
 
@@ -281,11 +339,51 @@ public class WriteCoordinator {
         }
     }
 
+    /**
+     * Commit the engine's durability for seq and evict any indexed entries
+     * whose sequence is at or below the committed seq. Idempotent.
+     *
+     * <p>If the primary engine implements {@link
+     * com.polyglotdb.engine.EnginePersistenceContract} we use its
+     * {@code commitAndBumpSeq(seq)} helper, which flushes + persists the
+     * sidecar so the eviction is durable. Engines that do not implement
+     * {@code EPC} (e.g. legacy single-engine shims) skip the commit step — the
+     * index is still evicted because the engine write happened in-line before
+     * the index was populated.
+     */
+    private void commitAndEvictUpTo(long seq) {
+        if (primaryEngine instanceof com.polyglotdb.engine.EnginePersistenceContract epc) {
+            try {
+                epc.commitAndBumpSeq(seq);
+            } catch (com.polyglotdb.core.StorageException e) {
+                // Engine commit failed — DO NOT evict; the WAL holds the
+                // truth and recovery will reconcile. Surface for logs;
+                // callers will likely observe an obvious failure on a
+                // subsequent read.
+                logger.warn("commitAndBumpSeq({}) failed: {} — leaving WALIndex untouched",
+                        seq, e.getMessage());
+                return;
+            }
+        }
+        walIndex.evictUpToSequence(seq);
+    }
+
     public StorageEngine getPrimaryEngine() {
         return primaryEngine;
     }
 
     public boolean hasSecondaryEngine() {
         return secondaryQueue != null;
+    }
+
+    public void setModeSelector(WalModeSelector selector) {
+        this.modeSelector = selector;
+    }
+
+    private WalMode effectiveMode() {
+        if (modeSelector != null) {
+            return modeSelector.determine();
+        }
+        return WalMode.SYNCHRONOUS;
     }
 }
