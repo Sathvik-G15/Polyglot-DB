@@ -902,6 +902,25 @@ public class KVStore implements AutoCloseable {
     }
 
     /**
+     * Phase-6 sticky-read helper. Returns the current leader's node id
+     * for use in the {@code x-polyglotdb-leader} trailer on a
+     * {@code FAILED_PRECONDITION} redirect response. Returns null if
+     * no leader can be determined (e.g. single-node synthetic mode).
+     */
+    public String currentLeaderId() {
+        if (leaderElectionService != null) {
+            return leaderElectionService.currentLeaderId();
+        }
+        // Non-hybrid mode: this node IS the only node.
+        return localNodeId();
+    }
+
+    /** Local node id from the WAL; used for default leader-id and tests. */
+    private String localNodeId() {
+        return wal != null ? wal.localNodeId() : null;
+    }
+
+    /**
      * Returns the truncator so test harnesses can drive manual truncation
      * passes without waiting for the periodic scheduler.
      */

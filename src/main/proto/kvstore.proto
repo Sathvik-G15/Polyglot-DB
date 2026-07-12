@@ -41,6 +41,15 @@ message PutResponse {
 
 message GetRequest {
   string key = 1;
+  // Phase-6 sticky-read. When non-zero, the replica will only serve the
+  // read locally if the cluster watermark has converged past this seq
+  // (i.e. every configured peer has durably applied at least seq on
+  // its side). If the replica's clusterHas(seq) returns false, the
+  // read is rejected with FAILED_PRECONDITION and a leader-id trailer
+  // so the client can retry on the leader. Set to 0 (default) to
+  // opt out of sticky-reads and accept eventual consistency — the
+  // replica will serve whatever value it has locally.
+  int64 last_ack_seq = 2;
 }
 
 message GetResponse {
