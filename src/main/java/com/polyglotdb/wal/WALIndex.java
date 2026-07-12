@@ -99,12 +99,14 @@ public class WALIndex {
      */
     public void put(String key, WALEntry entry) {
         boolean[] inserted = new boolean[1];
+        long[] oldSeq = new long[1];
         byKey.compute(key, (k, existing) -> {
             if (existing == null) {
                 inserted[0] = true;
                 return entry;
             }
             if (entry.sequenceNumber() > existing.sequenceNumber()) {
+                oldSeq[0] = existing.sequenceNumber();
                 inserted[0] = true;
                 return entry;
             }
@@ -112,43 +114,13 @@ public class WALIndex {
         });
 
         if (!inserted[0]) {
-            // The existing entry is newer (or equal). No-op across
-            // both indexes. Crucial: don't trample any prior
-            // (seq → key) mapping for older seqs of this key, since
-            // eviction is keyed by seq.
             return;
         }
 
         long newSeq = entry.sequenceNumber();
-        // Drop any prior mapping for this key (a stale seq would
-        // otherwise survive eviction and leak a tombstone entry).
-        // We must do this in bySeq even when the prior entry was
-        // elsewhere; ConcurrentSkipListMap's remove handles that.
-        // (The prior entry's (key, seq) pair, if someone else holds
-        // a reference into bySeq, will be cleaned up lazily by the
-        // next eviction once its actual seq falls below the floor.)
-        //
-        // For exact correctness, when we replace an entry, we should
-        // also forget the OLD seq. The prior seq is NOT equal to newSeq
-        // (otherwise we'd be a no-op), so bySeq may currently map
-        // (oldSeq → key). Removing by oldSeq is only sound if no other
-        // active index entry still holds that seq — which is the case
-        // because each WRITE produces a unique seq.
-        // We don't have a direct reference to the old seq, but it's
-        // safe to walk bySeq once under a brief guard; in practice
-        // ConcurrentSkipListMap.entrySet() iteration is wait-free for
-        // readers, and we make a single pass.
-        //
-        // Performance note: an old entry is replaced only when this
-        // write is a higher-seq update for the same key — i.e. an
-        // UPDATE. The for-loop below walks bySeq, identifies the key,
-        // and removes its stale mapping. The walk amortises to less
-        // than one iteration per eviction cycle, since most keys
-        // only ever appear at one seq.
-        if (bySeq.containsValue(key)) {
-            bySeq.values().removeIf(key::equals);  // remove ALL old (oldSeq → thisKey)
+        if (oldSeq[0] != 0L) {
+            bySeq.remove(oldSeq[0], key);
         }
-
         bySeq.put(newSeq, key);
         count.incrementAndGet();
 
