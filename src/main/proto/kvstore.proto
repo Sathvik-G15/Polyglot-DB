@@ -5,20 +5,38 @@ package polyglotdb;
 option java_package = "com.polyglotdb.grpc";
 option java_multiple_files = true;
 
+// ---------- Phase-3 surface ----------
+//
+// Hybrid model: eventual consistency + single-writer safety.
+// There are intentionally NO read-consistency modes (no LINEARIZABLE /
+// FOLLOWER_SAFE / leader-only reads). Phase-3 stays consistent with the
+// hybrid invariants I4 (fencing epoch monotonicity) and the absence of
+// any read quorum.
+
 service KVStore {
-  rpc Put (PutRequest) returns (PutResponse);
-  rpc Get (GetRequest) returns (GetResponse);
-  rpc Delete (DeleteRequest) returns (DeleteResponse);
+  // Phase-1 unary RPCs (existing)
+  rpc Put           (PutRequest)           returns (PutResponse);
+  rpc Get           (GetRequest)           returns (GetResponse);
+  rpc Delete        (DeleteRequest)        returns (DeleteResponse);
+
+  // Phase-3 additions
+  rpc Exists        (ExistsRequest)        returns (ExistsResponse);
+  rpc RangeScan     (RangeScanRequest)     returns (stream KeyValueEntry);
+  rpc PatternQuery  (PatternQueryRequest)  returns (stream KeyValueEntry);
+  rpc ClusterStatus (ClusterStatusRequest) returns (ClusterStatusResponse);
+  rpc Subscribe     (SubscribeRequest)     returns (stream SubscribeEvent);
 }
 
+// ----------------------- Phase-1 messages -----------------------
+
 message PutRequest {
-  string key = 1;
-  bytes value = 2;
+  string key   = 1;
+  bytes  value = 2;
 }
 
 message PutResponse {
-  bool success = 1;
-  string error = 2;
+  bool   success = 1;
+  string error   = 2;
 }
 
 message GetRequest {
@@ -26,8 +44,8 @@ message GetRequest {
 }
 
 message GetResponse {
-  bytes value = 1;
-  bool found = 2;
+  bool   found = 1;
+  bytes  value = 2;
 }
 
 message DeleteRequest {
@@ -35,5 +53,69 @@ message DeleteRequest {
 }
 
 message DeleteResponse {
-  bool success = 1;
+  bool   success = 1;
+}
+
+// ----------------------- Phase-3 messages -----------------------
+
+message ExistsRequest {
+  string key = 1;
+}
+
+message ExistsResponse {
+  bool exists = 1;
+}
+
+message ClusterStatusRequest {
+  // Empty body — server-side inspection of state.
+}
+
+message ClusterStatusResponse {
+  string leader_id        = 1;
+  uint64 term             = 2;
+  uint64 local_applied_seq = 3;
+  uint64 mesh_lag         = 4;
+  uint64 epoch            = 5;
+  string replication_state = 6;
+}
+
+message RangeScanRequest {
+  string start_key     = 1;
+  string end_key       = 2;
+  bool   exclusive_end = 3;
+  uint32 chunk_size    = 4;
+  // Field 10 reserved for Phase-3.5 FilterExpr (FilterExpr filter_expr = 10;).
+  reserved 5 to 9;
+  reserved 10;
+  reserved 11 to 20;
+}
+
+message PatternQueryRequest {
+  string glob       = 1;
+  uint32 limit      = 2;
+  uint32 chunk_size = 3;
+  // Field 10 reserved for Phase-3.5 FilterExpr.
+  reserved 4 to 9;
+  reserved 10;
+  reserved 11 to 20;
+}
+
+message KeyValueEntry {
+  string key     = 1;
+  bytes  value   = 2;
+  uint64 seq     = 3;   // WAL sequence number at which this key was last written
+}
+
+message SubscribeRequest {
+  string pattern         = 1;
+  uint64 last_resume_seq = 2;
+  uint32 chunk_size      = 3;
+}
+
+message SubscribeEvent {
+  uint64 seq        = 1;
+  string key        = 2;
+  bytes  value      = 3;
+  bool   is_delete  = 4;
+  uint64 timestamp_ns = 5;
 }

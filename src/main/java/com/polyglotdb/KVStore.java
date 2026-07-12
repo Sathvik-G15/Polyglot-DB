@@ -7,6 +7,7 @@ import com.polyglotdb.coordinator.SyncWorker;
 import com.polyglotdb.coordinator.WorkloadTracker;
 import com.polyglotdb.coordinator.WriteCoordinator;
 import com.polyglotdb.coordinator.SyncCheckpoint;
+import com.polyglotdb.coordinator.subscribe.WALAppendBus;
 import com.polyglotdb.core.OperationType;
 import com.polyglotdb.core.StorageEngine;
 import com.polyglotdb.core.StorageException;
@@ -18,10 +19,13 @@ import com.polyglotdb.hybrid.HybridConfig;
 import com.polyglotdb.hybrid.HybridReplicationCoordinator;
 import com.polyglotdb.control.LeaderElectionService;
 import com.polyglotdb.control.ControlPlaneConfig;
+import com.polyglotdb.control.ClusterIdentity;
 import com.polyglotdb.network.PeerConnectionManager;
 import com.polyglotdb.replication.ReplicationConfig;
 import com.polyglotdb.replication.ReplicationManager;
 import com.polyglotdb.replication.ReplicationManagerImpl;
+import com.polyglotdb.replication.log.WALTruncator;
+import com.polyglotdb.replication.log.WALWatermark;
 import com.polyglotdb.wal.WAL;
 import com.polyglotdb.wal.WALEntry;
 import com.polyglotdb.wal.WALIndex;
@@ -36,6 +40,7 @@ import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.StampedLock;
 
 /**
  * Single-node key-value store with multi-engine support.
@@ -78,6 +83,23 @@ import java.util.concurrent.TimeUnit;
 public class KVStore implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(KVStore.class);
+
+    /**
+     * Lock used to guard reads and writes against structural changes
+     * (close, recovery). StampedLock gives readers an optimistic fast
+     * path: tryOptimisticRead returns immediately, and the value
+     * observed under that stamp must be validated before being acted on.
+     * The downside of optimistic reads is that they may fail under
+     * concurrent writes — we fall back to a read lock in that case.
+     *
+     * <p>The class-level {@code synchronized} that used to serialize ALL
+     * reads and writes to this instance has been removed in favor of
+     * this StampedLock. Each component (WAL, ReadCoordinator,
+     * WriteCoordinator, engines) is itself thread-safe, so the lock here
+     * is only needed for memory visibility / ordering across ops and to
+     * keep {@code close()} exclusive with ongoing ops.
+     */
+    private final StampedLock gate = new StampedLock();
 
     /**
      * Default capacity for the secondary engine sync queue.
@@ -192,6 +214,32 @@ public class KVStore implements AutoCloseable {
     private final HybridReplicationCoordinator hybridReplicationCoordinator;
 
     /**
+     * Publication bus for WAL appends. Wired into the {@link WAL} during
+     * construction so listeners (e.g. {@code SubscriptionServiceImpl} for the
+     * Phase-3 server-streaming {@code Subscribe} RPC) are notified after each
+     * batch fsync. Single instance per KVStore.
+     */
+    private final WALAppendBus walAppendBus = new WALAppendBus();
+
+    /**
+     * Cluster watermark tracker. The watermark = min(this node's applied seq,
+     * every peer's applied seq). Set on construction from the primary engine's
+     * loaded {@code applied_seq.meta}; updated as engine batches apply and as
+     * peer ACKs land. Required by {@link WALTruncator} to compute the
+     * truncation floor.
+     */
+    private final WALWatermark walWatermark = new WALWatermark();
+
+    /**
+     * Background truncator. Started by every {@link KVStore} mode (legacy,
+     * replication-aware, and hybrid) so the WAL file is bounded over the
+     * runtime. Uses {@link WAL#runUnderTruncateLock} to serialise against
+     * concurrent appenders so a window between snapshot and rename cannot
+     * leak entries.
+     */
+    private final WALTruncator walTruncator;
+
+    /**
      * Optional metrics server to expose Prometheus metrics.
      */
     private MetricsServer metricsServer;
@@ -279,6 +327,7 @@ public class KVStore implements AutoCloseable {
         logger.info("Opening KVStore at: {} (secondary={}, hashCache={})", dataDir, enableSecondary, enableHashCache);
 
         this.wal = new WAL(dataDir.resolve("wal.log"));
+        this.wal.setAppendBus(walAppendBus);
         this.walIndex = new WALIndex(100_000);
 
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
@@ -317,6 +366,23 @@ public class KVStore implements AutoCloseable {
         this.writeCoordinator = new WriteCoordinator(wal, walIndex, primaryEngine, secondaryQueue, null, hashEngine, operationRouter, workloadTracker);
         this.readCoordinator = new ReadCoordinator(walIndex, primaryEngine, operationRouter, workloadTracker);
 
+        // Seed the cluster watermark from whatever the primary engine has
+        // already durably applied (loaded from its sidecar in the engine's
+        // constructor). The truncator uses this as the floor for safe
+        // truncation.
+        if (primaryEngine instanceof EnginePersistenceContract epc) {
+            walWatermark.setMyAppliedSeq(epc.appliedSeq());
+        }
+
+        // Truncator: prune the WAL above HEAD_ROOM below the watermark. In
+        // legacy mode the watermark is overwhelmingly the local applied seq
+        // because there are no peers; truncator is mostly idle here but
+        // correctness still holds because HEAD_ROOM absorbs any transient
+        // lag.
+        this.walTruncator = new WALTruncator(wal, walWatermark,
+                WALTruncator.DEFAULT_HEAD_ROOM,
+                WALTruncator.DEFAULT_TRUNCATE_INTERVAL_MS);
+
         recover();
 
         if (metricsPort > 0) {
@@ -329,6 +395,8 @@ public class KVStore implements AutoCloseable {
         } else {
             this.metricsServer = null;
         }
+
+        walTruncator.start();
 
         logger.info("KVStore ready at: {} (secondary={})", dataDir, enableSecondary);
     }
@@ -348,6 +416,7 @@ public class KVStore implements AutoCloseable {
 
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
         this.wal = new WAL(dataDir.resolve("wal.log"), replConfig.localNodeId());
+        this.wal.setAppendBus(walAppendBus);
         this.walIndex = new WALIndex(100_000);
 
         this.secondaryEngine = null;
@@ -386,9 +455,22 @@ public class KVStore implements AutoCloseable {
         this.writeCoordinator = new WriteCoordinator(wal, walIndex, primaryEngine, secondaryQueue, replicationManager, null, operationRouter, workloadTracker);
         this.readCoordinator = new ReadCoordinator(walIndex, primaryEngine, operationRouter, workloadTracker);
 
+        // Seed the cluster watermark from the engine's durably-applied seq.
+        // Peer ACKs reported via {@link ReplicationManagerImpl#onAck} push
+        // observed(seq) into the same watermark, so the truncator has a
+        // working minimum across local + peer applied seqs.
+        if (primaryEngine instanceof EnginePersistenceContract epc) {
+            walWatermark.setMyAppliedSeq(epc.appliedSeq());
+        }
+        this.walTruncator = new WALTruncator(wal, walWatermark,
+                WALTruncator.DEFAULT_HEAD_ROOM,
+                WALTruncator.DEFAULT_TRUNCATE_INTERVAL_MS);
+
         recover();
 
         this.metricsServer = null;
+
+        walTruncator.start();
 
         logger.info("KVStore ready at: {} (nodeId={})", dataDir, replConfig.localNodeId());
     }
@@ -431,6 +513,7 @@ public class KVStore implements AutoCloseable {
 
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
         this.wal = new WAL(dataDir.resolve("wal.log"), replCfg.localNodeId());
+        this.wal.setAppendBus(walAppendBus);
         this.walIndex = new WALIndex(100_000);
 
         this.secondaryEngine = null;
@@ -513,7 +596,16 @@ public class KVStore implements AutoCloseable {
         // ----------------------------------------------------------------
         recover();
 
+        if (primaryEngine instanceof EnginePersistenceContract epc) {
+            walWatermark.setMyAppliedSeq(epc.appliedSeq());
+        }
+        this.walTruncator = new WALTruncator(wal, walWatermark,
+                WALTruncator.DEFAULT_HEAD_ROOM,
+                WALTruncator.DEFAULT_TRUNCATE_INTERVAL_MS);
+
         this.metricsServer = null;
+
+        walTruncator.start();
 
         logger.info("KVStore ready (hybrid) at: {} (nodeId={}, controlPort={})",
             dataDir, replCfg.localNodeId(), ctrlCfg.controlPort());
@@ -616,25 +708,32 @@ public class KVStore implements AutoCloseable {
      * @throws IllegalArgumentException if key is null/empty or value is null
      * @throws StorageException        if the write fails
      */
-    public synchronized void put(String key, byte[] value) throws StorageException {
+    public void put(String key, byte[] value) throws StorageException {
         validateKey(key);
         if (value == null) {
             throw new IllegalArgumentException("Value cannot be null");
         }
-        if (hybridReplicationCoordinator != null) {
-            // Phase-2 (hybrid): lease-gated write via HybridReplicationCoordinator.
-            // The WriteCoordinator inside it is what produces the durable WAL
-            // append; we do NOT call writeCoordinator.put directly here.
-            try {
-                hybridReplicationCoordinator.put(key, value);
-            } catch (com.polyglotdb.hybrid.NotLeaderException nle) {
-                // Re-thrown as a StorageException so the public surface of KVStore
-                // remains exception-stable.
-                throw new StorageException(nle.getMessage(), nle);
+        // Acquire write lock so that close()/recovery can interleave
+        // cleanly. The hot path inside is handled by WriteCoordinator.
+        long stamp = gate.writeLock();
+        try {
+            if (hybridReplicationCoordinator != null) {
+                // Phase-2 (hybrid): lease-gated write via HybridReplicationCoordinator.
+                // The WriteCoordinator inside it is what produces the durable WAL
+                // append; we do NOT call writeCoordinator.put directly here.
+                try {
+                    hybridReplicationCoordinator.put(key, value);
+                } catch (com.polyglotdb.hybrid.NotLeaderException nle) {
+                    // Re-thrown as a StorageException so the public surface of KVStore
+                    // remains exception-stable.
+                    throw new StorageException(nle.getMessage(), nle);
+                }
+                return;
             }
-            return;
+            writeCoordinator.put(key, value);
+        } finally {
+            gate.unlockWrite(stamp);
         }
-        writeCoordinator.put(key, value);
     }
 
     /**
@@ -649,9 +748,28 @@ public class KVStore implements AutoCloseable {
      * @throws IllegalArgumentException if key is null or empty
      * @throws StorageException        if the read fails
      */
-    public synchronized byte[] get(String key) throws StorageException {
+    public byte[] get(String key) throws StorageException {
         validateKey(key);
-        return readCoordinator.get(key);
+        // Optimistic read — fast path: no contention. After the read,
+        // we validate the stamp; if a writer raced, retry under read
+        // lock. Either way no global serialisation.
+        long stamp = gate.tryOptimisticRead();
+        if (stamp != 0L) {
+            try {
+                byte[] v = readCoordinator.get(key);
+                if (gate.validate(stamp)) {
+                    return v;
+                }
+            } catch (RuntimeException re) {
+                // fall through to locked read
+            }
+        }
+        stamp = gate.readLock();
+        try {
+            return readCoordinator.get(key);
+        } finally {
+            gate.unlockRead(stamp);
+        }
     }
 
     /**
@@ -665,17 +783,22 @@ public class KVStore implements AutoCloseable {
      * @throws IllegalArgumentException if key is null or empty
      * @throws StorageException        if the delete fails
      */
-    public synchronized void delete(String key) throws StorageException {
+    public void delete(String key) throws StorageException {
         validateKey(key);
-        if (hybridReplicationCoordinator != null) {
-            try {
-                hybridReplicationCoordinator.delete(key);
-            } catch (com.polyglotdb.hybrid.NotLeaderException nle) {
-                throw new StorageException(nle.getMessage(), nle);
+        long stamp = gate.writeLock();
+        try {
+            if (hybridReplicationCoordinator != null) {
+                try {
+                    hybridReplicationCoordinator.delete(key);
+                } catch (com.polyglotdb.hybrid.NotLeaderException nle) {
+                    throw new StorageException(nle.getMessage(), nle);
+                }
+                return;
             }
-            return;
+            writeCoordinator.delete(key);
+        } finally {
+            gate.unlockWrite(stamp);
         }
-        writeCoordinator.delete(key);
     }
 
     /**
@@ -686,9 +809,25 @@ public class KVStore implements AutoCloseable {
      * @throws IllegalArgumentException if key is null or empty
      * @throws StorageException        if the check fails
      */
-    public synchronized boolean exists(String key) throws StorageException {
+    public boolean exists(String key) throws StorageException {
         validateKey(key);
-        return readCoordinator.exists(key);
+        long stamp = gate.tryOptimisticRead();
+        if (stamp != 0L) {
+            try {
+                boolean v = readCoordinator.exists(key);
+                if (gate.validate(stamp)) {
+                    return v;
+                }
+            } catch (RuntimeException re) {
+                // fall through to locked read
+            }
+        }
+        stamp = gate.readLock();
+        try {
+            return readCoordinator.exists(key);
+        } finally {
+            gate.unlockRead(stamp);
+        }
     }
 
     /**
@@ -711,8 +850,13 @@ public class KVStore implements AutoCloseable {
      *
      * @throws StorageException if flush fails
      */
-    public synchronized void flush() throws StorageException {
-        primaryEngine.flush();
+    public void flush() throws StorageException {
+        long stamp = gate.writeLock();
+        try {
+            primaryEngine.flush();
+        } finally {
+            gate.unlockWrite(stamp);
+        }
     }
 
     /**
@@ -720,7 +864,8 @@ public class KVStore implements AutoCloseable {
      *
      * @return engine metrics
      */
-    public synchronized com.polyglotdb.core.EngineMetrics getMetrics() {
+    public com.polyglotdb.core.EngineMetrics getMetrics() {
+        // Metrics are atomic counters (LongAdder) — safe to read unstable.
         return primaryEngine.getMetrics();
     }
 
@@ -729,7 +874,8 @@ public class KVStore implements AutoCloseable {
      *
      * @return workload profile snapshot
      */
-    public synchronized WorkloadTracker.WorkloadProfile getWorkloadProfile() {
+    public WorkloadTracker.WorkloadProfile getWorkloadProfile() {
+        // WorkloadTracker snapshot is internally consistent, no gate needed.
         return workloadTracker.getProfile();
     }
 
@@ -739,12 +885,28 @@ public class KVStore implements AutoCloseable {
      * @param key the key to route
      * @return the routing decision with engine type and reason
      */
-    public synchronized RouteDecision getRouteDecision(String key) {
+    public RouteDecision getRouteDecision(String key) {
         return operationRouter.explainReadRouting(key);
     }
 
     public ReplicationManager getReplicationManager() {
         return replicationManager;
+    }
+
+    /**
+     * Returns the cluster watermark used by the WAL truncator. Test-only
+     * accessor for invariants coverage.
+     */
+    public com.polyglotdb.replication.log.WALWatermark getWalWatermark() {
+        return walWatermark;
+    }
+
+    /**
+     * Returns the truncator so test harnesses can drive manual truncation
+     * passes without waiting for the periodic scheduler.
+     */
+    public com.polyglotdb.replication.log.WALTruncator getWalTruncator() {
+        return walTruncator;
     }
 
     public long getSyncWorkerSyncedCount() {
@@ -757,6 +919,77 @@ public class KVStore implements AutoCloseable {
 
     public boolean isSyncWorkerRunning() {
         return syncWorker != null && syncWorker.isRunning();
+    }
+
+    /**
+     * Returns the publication bus for in-process subscribers to WAL appends.
+     *
+     * <p>Phase-3 server-streaming {@code Subscribe} uses this to register a
+     * listener that pushes {@link com.polyglotdb.grpc.SubscribeEvent}s back
+     * to the gRPC client. Each {@link KVStore} returns the same instance
+     * it wired into its {@link WAL}.
+     */
+    public WALAppendBus getWalAppendBus() {
+        return walAppendBus;
+    }
+
+    /**
+     * Direct accessor for the warranty-log. Reserved for tests and Phase-3
+     * RPC implementations that need {@code readFrom(seq)} / sequence
+     * queries. Most callers should use {@link #getClusterStatus()} for
+     * high-level visibility.
+     */
+    public WAL getWal() {
+        return wal;
+    }
+
+    /**
+     * Direct accessor for the leader-election service. {@code null} when
+     * the {@code KVStore} was opened in non-hybrid (single-node without a
+     * Ratis cluster) mode. Used by the Phase-3 {@code ClusterStatus} RPC.
+     */
+    public LeaderElectionService getLeaderElectionService() {
+        return leaderElectionService;
+    }
+
+    /**
+     * Snapshot of cluster state. Designed for the Phase-3 {@code ClusterStatus}
+     * RPC. In non-hybrid single-node mode the {@code leaderId} defaults to
+     * {@code "local"}, {@code term} is the WAL local-monotonic sequence, and
+     * the {@code replicationState} reads {@code "single_node"}.
+     */
+    public com.polyglotdb.grpc.ClusterStatusResponse clusterStatus() {
+        var builder = com.polyglotdb.grpc.ClusterStatusResponse.newBuilder();
+        long localSeq = wal != null ? wal.getCurrentSequence() : 0L;
+        leaderElectionServiceLoop: {
+            if (leaderElectionService != null) {
+                String leader = leaderElectionService.currentLeaderId();
+                if (leader != null) builder.setLeaderId(leader);
+                else builder.setLeaderId("");
+                builder.setEpoch(leaderElectionService.currentEpoch());
+                builder.setReplicationState(
+                    leaderElectionService.ownsLease() ? "leader" : "follower");
+            } else {
+                builder.setLeaderId("local");
+                builder.setEpoch(localSeq);
+                builder.setReplicationState("single_node");
+            }
+        }
+        builder.setTerm(0);  // term is control-plane specific; single-node has no Raft term
+        builder.setLocalAppliedSeq(localSeq);
+        long meshLag = 0;
+        if (replicationManager instanceof com.polyglotdb.replication.ReplicationManagerImpl rm) {
+            try {
+                long latestLocal = rm.getLatestLocalSeq();
+                if (latestLocal > localSeq) {
+                    meshLag = latestLocal - localSeq;
+                }
+            } catch (Exception ignored) {
+                // RepMgm may be in transient state during start-up
+            }
+        }
+        builder.setMeshLag(meshLag);
+        return builder.build();
     }
 
     /**
@@ -801,8 +1034,16 @@ public class KVStore implements AutoCloseable {
             long lastSeq = entries.get(entries.size() - 1).sequenceNumber();
             wal.markCheckpoint(lastSeq);
             if (primaryEngine instanceof EnginePersistenceContract epc) {
-                epc.setAppliedSeq(lastSeq);
+                // PRE-PR-9: persist the sidecar so future reopens see the
+                // up-to-date applied floor (rather than stale). The EPC
+                // contract documents setAppliedSeq as not-persisting so
+                // the writer takes responsibility here -- we use
+                // commitAndBumpSeq which has built-in guard against
+                // regression.
+                epc.commitAndBumpSeq(lastSeq);
             }
+            // PR-3: refresh the cluster watermark with the freshly-durable seq.
+            walWatermark.setMyAppliedSeq(lastSeq);
             logger.info("Recovery complete: replayed={} checkpoint={}",
                     replayed, lastSeq);
         } else {
@@ -838,8 +1079,30 @@ public class KVStore implements AutoCloseable {
      * Safe to call multiple times.
      */
     @Override
-    public synchronized void close() {
+    public void close() {
+        // Bag the write lock so any in-flight read/write completes
+        // before teardown begins. Without this gate, a concurrent
+        // read could observe a half-closed state.
+        long stamp = gate.writeLock();
+        try {
+            doClose();
+        } finally {
+            gate.unlockWrite(stamp);
+        }
+    }
+
+    private void doClose() {
         logger.info("Closing KVStore at: {}", dataDir);
+
+        // Stop the truncator BEFORE anything else so a final truncation pass
+        // doesn't race the engine close. close() is idempotent.
+        if (walTruncator != null) {
+            try {
+                walTruncator.close();
+            } catch (Exception e) {
+                logger.warn("Error closing WALTruncator", e);
+            }
+        }
 
         if (metricsServer != null) {
             metricsServer.stop();

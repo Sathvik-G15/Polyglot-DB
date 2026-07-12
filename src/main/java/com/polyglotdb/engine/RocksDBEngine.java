@@ -126,30 +126,42 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         // If false, RocksDB would throw an exception on first open - useful to
         // catch accidental wrong path configs in production.
         //
-        // setWriteBufferSize(64 * 1024 * 1024): Size of each memtable (in-memory
-        // skiplist). 64MB is a common default - large enough to batch many writes
-        // before flushing, reducing flush I/O. Too large increases recovery time.
+        // setWriteBufferSize(256 * 1024 * 1024): 256MB memtable size. Larger
+        // memtables batch more writes before flushing, reducing flush I/O.
+        // Phase-4 tuning: doubled from the 64MB Phase-1 default.
         //
-        // setMaxBackgroundJobs(4): Number of background threads for compaction
-        // and flush. Should be CPU cores minus 1 to avoid overcommitting. 4 is
-        // good for most machines; very large DBs benefit from more.
+        // setMaxBackgroundJobs: Number of background flush + compaction threads.
+        // Set to (CPU cores - 1, min 4) — Phase-4 tuning. Phase-1 used a static
+        // 4; production deployments typically want to match available cores so
+        // compaction can keep up with the ingest rate.
         //
-        // setMaxOpenFiles(1000): Maximum number of files to keep open. RocksDB
-        // uses file descriptors for SST files, WAL, and manifest. 1000 is
-        // conservative; production systems with millions of keys may need more
-        // (check `ulimit -n`). Too few hurts read performance (more reopens).
+        // setMaxOpenFiles(65536): RocksDB keeps up to this many SST file
+        // descriptors open. The Phase-1 default (1000) caused repeated file
+        // reopens at high key counts. 65536 matches the typical Linux
+        // `ulimit -n` ceiling; Phase-4 lifts this.
         //
         // setCompressionType(LZ4_COMPRESSION): Compression algorithm for SST
         // files. LZ4 is fast with good compression ratio (2:1 typical). Using
         // compression reduces disk space and I/O at cost of slight CPU usage.
         // Other options: ZSTD (better compression, slower), no compression
         // (fastest but most disk I/O).
+        //
+        // setMaxWriteBufferNumber(3): Number of memtable instances before
+        // flush stalls. Phase-1 default (2) creates a brief stall between
+        // memtable rotations; 3 absorbs the rotation latency.
+        //
+        // setBlockBasedTableConfig: Bloom filter (10 bits/key) + LRU block
+        // cache sized dynamically from maxMemory. Phase-1 had no filter and
+        // small/block-cache settings; Phase-4 corrects both.
+        int maxBackground = Math.max(4, Runtime.getRuntime().availableProcessors() - 1);
         this.options = new Options()
                 .setCreateIfMissing(true) // create DB if it doesn't exist
-                .setWriteBufferSize(64 * 1024 * 1024) // 64MB memtable size
-                .setMaxBackgroundJobs(4) // 4 background compaction threads
-                .setMaxOpenFiles(1000) // max open file descriptors
-                .setCompressionType(CompressionType.LZ4_COMPRESSION); // LZ4 compression for SST files
+                .setWriteBufferSize(256 * 1024 * 1024) // 256MB memtable size
+                .setMaxBackgroundJobs(maxBackground)
+                .setMaxOpenFiles(65536) // max open file descriptors
+                .setCompressionType(CompressionType.LZ4_COMPRESSION)
+                .setMaxWriteBufferNumber(3)
+                .setTableFormatConfig(buildBlockBasedTableConfig());
 
         // Create WriteOptions with WAL disabled.
         //
@@ -652,6 +664,25 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         }
     }
 
+    @Override
+    public void commitAndBumpSeq(long seq) throws StorageException {
+        checkNotClosed();
+
+        // Only advance if newer (callers may drive this from multiple sites
+        // and we must not regress). Flush+persist so eviction is safe.
+        if (seq <= appliedSeq.get()) {
+            return;
+        }
+        flush();
+        appliedSeq.set(seq);
+        try {
+            seqMeta.persist(appliedSeq.get());
+        } catch (StorageException e) {
+            logger.warn("Failed to persist appliedSeq={} — engine state is valid, recovery will reconcile",
+                    appliedSeq.get(), e);
+        }
+    }
+
     /**
      * Throws StorageException if this engine has been closed.
      *
@@ -665,5 +696,42 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         if (closed) {
             throw new StorageException("Engine is closed");
         }
+    }
+
+    /**
+     * Build a {@link BlockBasedTableConfig} tuned for read-heavy workloads.
+     *
+     * <p>Phase-4 wiring:
+     * <ul>
+     *   <li><b>Block-based table format</b> — RocksDB's default SST layout.
+     *       Compatible with point lookups and range scans.</li>
+     *   <li><b>Bloom filter (10 bits/key)</b> — RocksDB consults the filter
+     *       before any SST probe, skipping irrelevant blocks. With 10 bits
+     *       per key, false positives are ~1% which keeps read amplification
+     *       near 1 even with millions of keys.</li>
+     *   <li><b>Dynamically sized LRU block cache</b> — sized at
+     *       {@code maxMemory/4} with a 256MB ceiling. The cache holds
+     *       recently-read SST blocks so repeat reads never reach disk.
+     *       {@code cacheNumShardBits=8} means 256 shards — eliminates
+     *       contention between concurrent reader threads.</li>
+     *   <li><b>16KB blocks</b> — best for the typical 100-1000 byte value
+     *       range, balancing point-lookup latency vs. scan throughput.</li>
+     * </ul>
+     *
+     * <p>Returns a freshly-allocated {@link BlockBasedTableConfig}; the
+     * caller-controls lifetime via {@code setTableFormatConfig} which
+     * retains it natively.
+     */
+    private BlockBasedTableConfig buildBlockBasedTableConfig() {
+        Runtime rt = Runtime.getRuntime();
+        long maxMem = rt.maxMemory();
+        // Cap at 256MB; floors at 8MB for very small heaps.
+        long cacheBytes = Math.max(8L * 1024 * 1024, Math.min(256L * 1024 * 1024,
+            maxMem / 4));
+        return new BlockBasedTableConfig()
+            .setFilterPolicy(new BloomFilter(10))
+            .setBlockCacheSize(cacheBytes)
+            .setCacheNumShardBits(8)
+            .setBlockSize(16 * 1024);
     }
 }

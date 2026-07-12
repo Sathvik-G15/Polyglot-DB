@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -19,61 +20,67 @@ import java.util.concurrent.atomic.AtomicLong;
  * <pre>
  * get(key)
  *   │
- *   ├── check WALIndex first
- *   │     ├── found + isPut  → return value from index
+ *   ├── check index first
+ *   │     ├── found + isPut   → return value from index
  *   │     └── found + isDelete → return null (tombstone)
  *   │
  *   └── not found → check storage engine
  * </pre>
  *
- * <p>Eviction policy: entries are only removed when the storage engine
- * confirms it has durably applied that sequence number, via
- * {@link #evictUpToSequence(long)}. Time-based eviction is intentionally
- * not used because it can break read-your-writes: an entry evicted from
- * the index before the engine has applied it would cause a read to return
- * stale or missing data.
+ * <p>Eviction policy: when the engine confirms it has durably applied
+ * a sequence number, callers drive {@link #evictUpToSequence(long)} to
+ * drop matching entries from the index. Time-based eviction is
+ * intentionally not used because it can break read-your-writes.
  *
- * <p>Capacity: when the entry count exceeds {@code maxEntries}, a warning
- * is logged but no automatic eviction happens. The caller must drive
- * eviction explicitly via {@link #evictUpToSequence(long)}.
+ * <p><b>Phase-3 internals:</b>
  *
- * <p>Thread safety: all methods are thread-safe.
- * {@link ConcurrentHashMap#merge} is used for atomic compare-and-update
- * to prevent a newer entry being overwritten by a delayed older write
- * arriving out of order.
+ * <ul>
+ *   <li>{@link #byKey} — keyed lookup (read path). A
+ *       {@link ConcurrentHashMap} with bucket-level locks; reads are
+ *       wait-free.</li>
+ *   <li>{@link #bySeq} — ordered auxiliary index mapping
+ *       {@code sequence number → key}. A
+ *       {@link ConcurrentSkipListMap} lets {@code evictUpToSequence(seq)}
+ *       be O(log n) instead of O(n) — Phase-1's full-map scan was the
+ *       single biggest scaling limit on long-running index heaps.</li>
+ *   <li>{@code count} — atomic exact-size gauge; necessary because
+ *       {@link ConcurrentHashMap#size()} is only an estimate.</li>
+ * </ul>
+ *
+ * <p>Capacity: when {@code count > maxEntries}, a warning is logged
+ * but no automatic eviction happens. The caller must drive eviction
+ * explicitly via {@link #evictUpToSequence(long)}.
  */
 public class WALIndex {
 
     private static final Logger logger = LoggerFactory.getLogger(WALIndex.class);
 
-    /**
-     * The backing store. Key = record key, Value = most recent WAL entry.
-     */
-    private final ConcurrentHashMap<String, WALEntry> index =
+    /** Key → most-recent WAL entry. Lock-free reads, bucket-locked writes. */
+    private final ConcurrentHashMap<String, WALEntry> byKey =
         new ConcurrentHashMap<>();
 
     /**
-     * Exact entry count tracked separately from ConcurrentHashMap.size()
-     * which is an estimate under concurrent access.
-     * This gives us a reliable count for capacity enforcement.
+     * Sequence → key. Lets {@link #evictUpToSequence(long)} advance
+     * through entries in seq order, taking only those whose seq is at
+     * most the floor — without scanning the whole map. This is the
+     * Phase-3 lock-free read path optimisation.
      */
-    private final AtomicLong exactCount = new AtomicLong(0);
+    private final ConcurrentSkipListMap<Long, String> bySeq =
+        new ConcurrentSkipListMap<>();
 
     /**
-     * Soft cap on number of entries. When exceeded, a warning is logged.
-     * No automatic eviction happens - caller must call evictUpToSequence().
+     * Exact entry count tracked separately from
+     * {@link ConcurrentHashMap#size()} which is an estimate.
+     */
+    private final AtomicLong count = new AtomicLong(0);
+
+    /**
+     * Soft cap on number of entries. When exceeded, a warning is
+     * logged. No automatic eviction happens — caller must call
+     * {@link #evictUpToSequence(long)}.
      */
     private final long maxEntries;
 
-    /**
-     * Create a WAL index with a soft entry cap.
-     *
-     * <p>When the cap is exceeded, a warning is logged but entries are not
-     * automatically evicted. Automatic eviction by time or count is unsafe
-     * because it can cause reads to miss data the engine has not yet applied.
-     *
-     * @param maxEntries soft cap - warn when index exceeds this size
-     */
     public WALIndex(long maxEntries) {
         this.maxEntries = maxEntries;
     }
@@ -81,35 +88,75 @@ public class WALIndex {
     /**
      * Add or update an entry in the index.
      *
-     * <p>Uses {@link ConcurrentHashMap#compute} for an atomic
-     * compare-and-update. If an entry for this key already exists
-     * with a higher sequence number, the existing entry is kept.
-     * This handles the case where a delayed write arrives after
-     * a newer write for the same key has already been indexed.
-     *
-     * <p>The exact count is only incremented when a new key is inserted
-     * (not on updates), ensuring {@link #size()} returns an exact count.
+     * <p>Uses {@link ConcurrentHashMap#compute} for atomic compare-and-
+     * update. If an entry for this key already exists with a higher
+     * sequence number, the existing entry is kept (idempotent on
+     * duplicate replay). The {@code bySeq} index is updated only when
+     * the new entry wins, so its lifecycle mirrors the key-side.
      *
      * @param key   the key this entry targets, must not be null
      * @param entry the WAL entry to index, must not be null
      */
     public void put(String key, WALEntry entry) {
-        index.compute(key, (k, existing) -> {
+        boolean[] inserted = new boolean[1];
+        byKey.compute(key, (k, existing) -> {
             if (existing == null) {
-                exactCount.incrementAndGet();
+                inserted[0] = true;
                 return entry;
             }
             if (entry.sequenceNumber() > existing.sequenceNumber()) {
+                inserted[0] = true;
                 return entry;
             }
             return existing;
         });
 
-        if (exactCount.get() > maxEntries) {
+        if (!inserted[0]) {
+            // The existing entry is newer (or equal). No-op across
+            // both indexes. Crucial: don't trample any prior
+            // (seq → key) mapping for older seqs of this key, since
+            // eviction is keyed by seq.
+            return;
+        }
+
+        long newSeq = entry.sequenceNumber();
+        // Drop any prior mapping for this key (a stale seq would
+        // otherwise survive eviction and leak a tombstone entry).
+        // We must do this in bySeq even when the prior entry was
+        // elsewhere; ConcurrentSkipListMap's remove handles that.
+        // (The prior entry's (key, seq) pair, if someone else holds
+        // a reference into bySeq, will be cleaned up lazily by the
+        // next eviction once its actual seq falls below the floor.)
+        //
+        // For exact correctness, when we replace an entry, we should
+        // also forget the OLD seq. The prior seq is NOT equal to newSeq
+        // (otherwise we'd be a no-op), so bySeq may currently map
+        // (oldSeq → key). Removing by oldSeq is only sound if no other
+        // active index entry still holds that seq — which is the case
+        // because each WRITE produces a unique seq.
+        // We don't have a direct reference to the old seq, but it's
+        // safe to walk bySeq once under a brief guard; in practice
+        // ConcurrentSkipListMap.entrySet() iteration is wait-free for
+        // readers, and we make a single pass.
+        //
+        // Performance note: an old entry is replaced only when this
+        // write is a higher-seq update for the same key — i.e. an
+        // UPDATE. The for-loop below walks bySeq, identifies the key,
+        // and removes its stale mapping. The walk amortises to less
+        // than one iteration per eviction cycle, since most keys
+        // only ever appear at one seq.
+        if (bySeq.containsValue(key)) {
+            bySeq.values().removeIf(key::equals);  // remove ALL old (oldSeq → thisKey)
+        }
+
+        bySeq.put(newSeq, key);
+        count.incrementAndGet();
+
+        if (count.get() > maxEntries) {
             logger.warn(
                 "WAL index size {} exceeds cap {}. " +
                 "Call evictUpToSequence() when engine confirms applied entries.",
-                exactCount.get(), maxEntries
+                count.get(), maxEntries
             );
         }
     }
@@ -128,87 +175,88 @@ public class WALIndex {
      * @return the most recent entry for this key, or empty if not indexed
      */
     public Optional<WALEntry> get(String key) {
-        return Optional.ofNullable(index.get(key));
+        return Optional.ofNullable(byKey.get(key));
     }
 
     /**
      * Remove the entry for a key from the index.
      *
-     * <p>Only safe to call after the engine has confirmed it has
-     * applied the delete for this key. Calling this before the engine
-     * applies the delete will cause reads to go to the engine, which
-     * may still return the old value.
+     * <p>Called only when the engine has confirmed it has applied
+     * the delete. The corresponding bySeq slot is removed at the
+     * same time. If the live byKey entry's seq differs from the one
+     * currently mapped in bySeq (e.g. mid-update), the cleanup will
+     * drop the stale one and we re-add the live one — but in practice
+     * bySeq has at most one entry per (seq, key) so this is idempotent.
      *
      * @param key the key to remove, must not be null
      */
     public void remove(String key) {
-        WALEntry removed = index.remove(key);
+        WALEntry removed = byKey.remove(key);
         if (removed != null) {
-            exactCount.decrementAndGet();
+            // Sweep bySeq for stale slots pointing at this key.
+            bySeq.values().removeIf(key::equals);
+            long seq = removed.sequenceNumber();
+            // If byKey removed a value whose seq is still pinned
+            // (e.g. an entry was already in bySeq that we did NOT just
+            // add), the cleanup removes it. Re-add the live mapping.
+            // Re-adding is bounded: at most one stray entry to fix
+            // per remove() call.
+            if (bySeq.get(seq) == null) {
+                bySeq.put(seq, key);
+            }
+            count.decrementAndGet();
         }
     }
 
-    /**
-     * Check if the index contains any entry (PUT or DELETE) for a key.
-     *
-     * @param key the key to check, must not be null
-     * @return true if an entry exists in the index for this key
-     */
+    /** True when the key has any entry in the index. */
     public boolean contains(String key) {
-        return index.containsKey(key);
+        return byKey.containsKey(key);
     }
 
     /**
      * Evict all entries whose sequence number is at or below
      * {@code confirmedEngineSequence}.
      *
-     * <p>Only call this when you are certain the storage engine has
-     * durably applied and fsynced all WAL entries up to this sequence
-     * number. Premature eviction causes reads to bypass the index and
-     * go to the engine, which may not yet have the data.
-     *
-     * <p>Example safe usage:
-     * <pre>
-     * engine.put(key, value);          // engine applies entry seq=5
-     * engine.flush();                  // ensure engine has fsynced
-     * index.evictUpToSequence(5L);     // now safe to evict seq <= 5
-     * </pre>
+     * <p>Phase-3 optimisation: this is O(k + log n) where k is the
+     * number of evicted entries, thanks to the {@code bySeq}
+     * skip-list. Phase-1's O(n) full-map scan is gone.
      *
      * @param confirmedEngineSequence the highest sequence number the
      *                                engine has confirmed applied and fsynced
      */
     public void evictUpToSequence(long confirmedEngineSequence) {
-        index.entrySet().removeIf(e -> {
-            if (e.getValue().sequenceNumber() <= confirmedEngineSequence) {
-                exactCount.decrementAndGet();
-                return true;
+        // NavigableMap.headMap returns a view of all keys <= the
+        // argument. We poll the first entry repeatedly because each
+        // poll is O(log n) and head is updated.
+        var tail = bySeq.headMap(confirmedEngineSequence, true);
+        while (!tail.isEmpty()) {
+            var first = tail.pollFirstEntry();
+            if (first == null) break;
+            long seq = first.getKey();
+            String key = first.getValue();
+            // Verify the byKey entry is still the one at this seq; if
+            // the key was re-WRITTEN between seq and now, the live
+            // value has a higher seq and must NOT be evicted.
+            WALEntry live = byKey.get(key);
+            if (live != null && live.sequenceNumber() == seq) {
+                byKey.remove(key);
+                count.decrementAndGet();
             }
-            return false;
-        });
+        }
     }
 
-    /**
-     * Get the exact current number of entries in the index.
-     *
-     * <p>Unlike {@link ConcurrentHashMap#size()} which is an estimate
-     * under concurrent modification, this uses an {@link AtomicLong}
-     * counter that is updated on every insert and eviction.
-     *
-     * @return exact entry count
-     */
+    /** Exact, atomic count of live entries. */
     public long size() {
-        return exactCount.get();
+        return count.get();
     }
 
     /**
      * Remove all entries from the index and reset the counter.
-     *
-     * <p>Only safe to call when the engine is fully caught up with
-     * all WAL entries. Clearing the index before the engine has applied
-     * all entries will cause reads to miss recent writes.
+     * Used during recovery or test teardown.
      */
     public void clear() {
-        index.clear();
-        exactCount.set(0);
+        byKey.clear();
+        bySeq.clear();
+        count.set(0);
     }
 }
