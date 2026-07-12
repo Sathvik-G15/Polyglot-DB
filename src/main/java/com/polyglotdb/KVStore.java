@@ -7,6 +7,7 @@ import com.polyglotdb.coordinator.SyncWorker;
 import com.polyglotdb.coordinator.WorkloadTracker;
 import com.polyglotdb.coordinator.WriteCoordinator;
 import com.polyglotdb.coordinator.SyncCheckpoint;
+import com.polyglotdb.coordinator.SecondaryOverflowJournal;
 import com.polyglotdb.coordinator.subscribe.WALAppendBus;
 import com.polyglotdb.core.OperationType;
 import com.polyglotdb.core.StorageEngine;
@@ -338,13 +339,20 @@ public class KVStore implements AutoCloseable {
             this.hashEngine = null;
         }
 
+        SecondaryOverflowJournal overflowJournal = null;
         if (enableSecondary) {
             this.secondaryEngine = new LMDBEngine(dataDir.resolve("lmdb"));
             this.secondaryQueue = new LinkedBlockingQueue<>(DEFAULT_SECONDARY_QUEUE_CAPACITY);
+            try {
+                overflowJournal = new SecondaryOverflowJournal(dataDir);
+            } catch (java.io.IOException e) {
+                throw new StorageException("Failed to create secondary overflow journal", e);
+            }
             this.syncWorker = new SyncWorker("lmdb-sync", secondaryQueue, secondaryEngine,
                     new SyncCheckpoint(dataDir),
                     java.util.Optional.ofNullable(hashEngine),
-                    wal);
+                    wal,
+                    overflowJournal);
             this.syncThread = new Thread(syncWorker, "sync-worker-lmdb");
             this.syncThread.start();
             logger.info("Secondary engine (LMDB) started with WAL rehydration enabled");
@@ -364,6 +372,7 @@ public class KVStore implements AutoCloseable {
         this.operationRouter = new OperationRouter(workloadTracker, hashEngine, secondaryEngine, primaryEngine);
 
         this.writeCoordinator = new WriteCoordinator(wal, walIndex, primaryEngine, secondaryQueue, null, hashEngine, operationRouter, workloadTracker);
+        this.writeCoordinator.setSecondaryOverflowJournal(overflowJournal);
         this.readCoordinator = new ReadCoordinator(walIndex, primaryEngine, operationRouter, workloadTracker);
 
         // Seed the cluster watermark from whatever the primary engine has

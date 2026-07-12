@@ -93,6 +93,8 @@ public class WriteCoordinator {
 
     private volatile WalModeSelector modeSelector;
 
+    private SecondaryOverflowJournal secondaryOverflowJournal;
+
     public WriteCoordinator(WAL wal, WALIndex walIndex, StorageEngine engine) {
         this(wal, walIndex, engine, null, null, null, null, null);
     }
@@ -234,7 +236,16 @@ public class WriteCoordinator {
 
             if (secondaryQueue != null) {
                 boolean offered = secondaryQueue.offer(entry);
-                if (!offered) {
+                if (!offered && secondaryOverflowJournal != null) {
+                    try {
+                        secondaryOverflowJournal.append(entry);
+                        logger.warn("Secondary queue full, entry seq={} for key={} overflowed to journal",
+                                seq, key);
+                    } catch (Exception e) {
+                        logger.error("SecondaryOverflowJournal append failed for seq={}: {}",
+                                seq, e.getMessage());
+                    }
+                } else if (!offered) {
                     logger.warn("Secondary queue full, entry seq={} for key={} may be delayed",
                             seq, key);
                 }
@@ -322,7 +333,16 @@ public class WriteCoordinator {
 
             if (secondaryQueue != null) {
                 boolean offered = secondaryQueue.offer(tombstone);
-                if (!offered) {
+                if (!offered && secondaryOverflowJournal != null) {
+                    try {
+                        secondaryOverflowJournal.append(tombstone);
+                        logger.warn("Secondary queue full, delete seq={} for key={} overflowed to journal",
+                                seq, key);
+                    } catch (Exception e) {
+                        logger.error("SecondaryOverflowJournal append failed for seq={}: {}",
+                                seq, e.getMessage());
+                    }
+                } else if (!offered) {
                     logger.warn("Secondary queue full, delete seq={} for key={} may be delayed",
                             seq, key);
                 }
@@ -378,6 +398,10 @@ public class WriteCoordinator {
 
     public void setModeSelector(WalModeSelector selector) {
         this.modeSelector = selector;
+    }
+
+    public void setSecondaryOverflowJournal(SecondaryOverflowJournal journal) {
+        this.secondaryOverflowJournal = journal;
     }
 
     private WalMode effectiveMode() {

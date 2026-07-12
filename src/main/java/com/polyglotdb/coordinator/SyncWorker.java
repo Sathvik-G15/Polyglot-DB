@@ -123,6 +123,8 @@ public class SyncWorker implements Runnable {
      */
     private final com.polyglotdb.wal.WAL wal;
 
+    private final SecondaryOverflowJournal overflowJournal;
+
     /**
      * Total count of entries successfully synced since this worker started.
      * Does not include failed entries that are still being retried.
@@ -194,7 +196,7 @@ public class SyncWorker implements Runnable {
      */
     public SyncWorker(String name, BlockingQueue<WALEntry> queue, StorageEngine targetEngine,
                       SyncCheckpoint syncCheckpoint, Optional<StorageEngine> hashCache) {
-        this(name, queue, targetEngine, syncCheckpoint, hashCache, null);
+        this(name, queue, targetEngine, syncCheckpoint, hashCache, null, null);
     }
 
     /**
@@ -211,12 +213,31 @@ public class SyncWorker implements Runnable {
     public SyncWorker(String name, BlockingQueue<WALEntry> queue, StorageEngine targetEngine,
                       SyncCheckpoint syncCheckpoint, Optional<StorageEngine> hashCache,
                       com.polyglotdb.wal.WAL wal) {
+        this(name, queue, targetEngine, syncCheckpoint, hashCache, wal, null);
+    }
+
+    /**
+     * Creates a new SyncWorker with all options including the overflow journal.
+     *
+     * @param name              human-readable name for logging
+     * @param queue             queue to consume WAL entries from
+     * @param targetEngine      engine to sync entries to (secondary/LMDB)
+     * @param syncCheckpoint    durable checkpoint manager
+     * @param hashCache         optional hash cache engine (ConcurrentHashMap)
+     * @param wal               source WAL for rehydration; may be null
+     * @param overflowJournal   overflow journal for replaying overflowed entries; may be null
+     */
+    public SyncWorker(String name, BlockingQueue<WALEntry> queue, StorageEngine targetEngine,
+                      SyncCheckpoint syncCheckpoint, Optional<StorageEngine> hashCache,
+                      com.polyglotdb.wal.WAL wal,
+                      SecondaryOverflowJournal overflowJournal) {
         this.name = name;
         this.queue = queue;
         this.targetEngine = targetEngine;
         this.hashCache = hashCache != null ? hashCache : Optional.empty();
         this.syncCheckpoint = syncCheckpoint;
         this.wal = wal;
+        this.overflowJournal = overflowJournal;
         if (syncCheckpoint != null) {
             this.lastSyncedSequence.set(syncCheckpoint.readCheckpoint());
         }
@@ -244,6 +265,23 @@ public class SyncWorker implements Runnable {
         // LMDB and HashEngine); a chunk can be retried freely.
         if (wal != null) {
             rehydrateFromWal();
+        }
+
+        // -- Drain overflow journal before queue processing -------------------
+        // Entries that overflowed the secondary queue are re-played here so
+        // they are not permanently lost. Best-effort: if this fails we log and
+        // continue — the queue takes over and steady-state eventually catches up.
+        if (overflowJournal != null) {
+            try {
+                overflowJournal.drainAll(entries -> {
+                    for (WALEntry e : entries) {
+                        batchBuffer.add(e);
+                    }
+                });
+            } catch (Exception e) {
+                logger.warn("SyncWorker {} overflow journal drain failed: {}",
+                        name, e.getMessage());
+            }
         }
 
         while (running || !queue.isEmpty()) {
