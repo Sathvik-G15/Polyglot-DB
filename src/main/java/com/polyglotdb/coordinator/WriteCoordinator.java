@@ -381,10 +381,11 @@ public class WriteCoordinator {
             try {
                 epc.commitAndBumpSeq(seq);
                 if (throttleEnabled) {
+                    long prior = consecutiveCommitFailures.get();
                     throttleEnabled = false;
                     consecutiveCommitFailures.set(0);
-                    logger.info("Engine commit succeeded after {} failures — throttle released",
-                            consecutiveCommitFailures.get());
+                    logger.info("Engine commit succeeded after {} consecutive failures — throttle released",
+                            prior);
                 }
             } catch (com.polyglotdb.core.StorageException e) {
                 consecutiveCommitFailures.incrementAndGet();
