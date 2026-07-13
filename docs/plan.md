@@ -1,5 +1,5 @@
 # PolyglotDB Implementation Plan (Revised Architecture)
-**Last Updated:** July 2026 (revised to reflect actual codebase state)
+**Last Updated:** July 13, 2026 (Tier 1 + Tier 1.5 correctness fixes complete)
 
 > **⚠ Audit note for this snapshot.** This plan documents Phases 3, 3.5, and 4 as
 > *delivered*. Static review of the repository at this time finds **Phase 1
@@ -9,8 +9,9 @@
 > present. Phase-3.5 (Filter DSL), Phase-4 (FaultHook wired, crash-window tests,
 > YCSB benchmarks) are **partially implemented or planned**.
 >
-> See `../AUDIT.md` for the per-item D/I/M matrix and references to `docs/invariants-phase2.md`,
-> `docs/invariants-phase4.md`, `docs/phase-3.5-filter-dsl.md`, and `docs/testbed-ci.md`.
+> **July 13, 2026 update:** Tier 1 correctness fixes (6 items) and Tier 1.5 audit
+> follow-ups (5 items, F1–F5) have been implemented and tested. See
+> `../AUDIT.md` for the updated D/I/M matrix. 39 targeted tests pass.
 
 ---
 
@@ -23,6 +24,8 @@
 | Phase 3 | External API Layer (`gRPC: Put/Get/Delete/Exists/RangeScan/PatternQuery` + `Cluster.Status` + `Subscription.Subscribe` + `polyglotdb serve`) | ✅ **IN CODE** — proto defines all RPCs; `KVStoreServiceImpl`, `QueryServiceImpl`, `SubscriptionServiceImpl`, `GrpcServer` present. `polyglotdb serve --hybrid` throws `IllegalStateException` (CLI bridge pending). |
 | Phase 3.5 | Server‑Side Filter DSL (`query/expr/*.java`, `FilterExpr`, FILTER on `RangeScan`/`PatternQuery`) | ❌ **NOT in code** — `query/` package absent; field 10 reserved in proto |
 | Phase 4 | Operational Hardening (`FaultHook` + crash‑window tests + YCSB benchmarks) | ⚠️ **PARTIAL** — `FaultHook` + 6/7 window tests present; `bench/` package and remaining crash-window tests absent |
+| **Tier 1** | 6 correctness fixes (WALWatermark monotonicity, WALIndex O(n)→O(log n), GroupCommit CAS race, WriteCoordinator WalMode dispatch, SecondaryOverflowJournal, engine-commit throttle) | ✅ Complete in code + tests (`c02c966`, `f3c1642`, `7e91bb1`, `1e75b90`, `1302dce`) |
+| **Tier 1.5** | 5 audit follow‑ups (F1–F5: counter reset, throttle flag atomicity, WALIndex race, sentinel, KVStore close) | ✅ Complete in code + tests (`6a90770`, `e9dae89`, `ef4aedc`, `1e5b0a0`) |
 | M3 | Hybrid vault (5 multi‑node partition tests) | ⚠️ **PARTIAL** — 5 tests under `integration/hybrid/`; 15 claimed in plan text |
 
 **Current architecture in code:**
@@ -39,9 +42,15 @@
 
 **Tests Passing (claimed in plan, unverified at audit time):**
 
-* Default profile (`mvn test`) → **414** (per plan text)
+* Default profile (`mvn test`) → **414** (per plan text, unverified)
 * `-Phybrid-tests` profile in WSL → **443**
 * `-Pbenchmark` profile → **5** workloads with HdrHistogram CSV
+
+**Targeted tests verified (July 13, 2026):** 39 tests pass covering WALIndex,
+WAL, WriteCoordinator, WALWatermark, and WALEngineIntegration
+(`mvn test -Dtest="...WALIndexTest,...WALTest,...WriteCoordinatorTest,
+...WriteCoordinatorThrottleLogTest,...WALWatermarkClusterHasTest,
+...WALWatermarkMonotonicTest,...WALEngineIntegrationTest"`).
 
 > Phase 3 gRPC surface (QueryServiceImpl, SubscriptionServiceImpl) is
 > **present in code** contrary to earlier audit notes. This document

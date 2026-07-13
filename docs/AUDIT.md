@@ -1,5 +1,5 @@
 # PolyglotDB Implementation Audit
-**Last Updated:** July 2026
+**Last Updated:** July 13, 2026
 **Snapshot basis:** static review of `Polyglot-DB/src/` after the July-2026 PR sweep
 to close the Phase‑1/Phase‑2 correctness gaps catalogued in
 `flaws-phase1-phase2.md`.
@@ -223,9 +223,46 @@ Both gated on `-Dtest.mode=true`, wired in `pom.xml` via the
 
 ---
 
+## Tier 1 + Tier 1.5 Correctness Fixes
+
+Implemented July 13, 2026. All 11 fixes (6 Tier-1 + 5 Tier-1.5) committed and
+39 targeted tests passing.
+
+### Tier 1 — Critical Correctness Fixes
+
+| # | Finding | Fix | Commit |
+|---|---------|-----|--------|
+| T1 | `WALWatermark.setMyAppliedSeq` could go backwards under concurrent calls | `updateAndGet(prev → Math.max(prev, seq))` | WALWatermark.java pre-session |
+| T2 | WALIndex.overwrite was O(n) — `values().removeIf` scans entire map | `byKey.compute` captures old seq; `bySeq.remove(oldSeq, key)` is O(log n) | `c02c966` |
+| T3 | `GroupCommitWorker` — `updateAndGet` + dead-code `if (expect == null)` could leak executor thread | `getAndSet(mine)` atomic swap eliminates race | `f3c1642` |
+| T4 | `WriteCoordinator` double-fsync: `appendAsync().get()` already syncs; extra `sync()` call was redundant | `effectiveMode()` branches `appendAsync().get()` vs `append()`+`sync()` | `7e91bb1` |
+| T5 | No bound on secondary overflow queue; OOM on backpressure | `SecondaryOverflowJournal` — binary format, drop-oldest, `drainAll()` | `1e75b90` |
+| T6 | Engine-commit failures left throttle permanently enabled (sticky flag) | `throttleEnabled` flag + per-write fsync fallback | `1302dce` |
+
+### Tier 1.5 — Audit Follow-up Fixes (F1–F5)
+
+| # | Finding | Fix | Commit |
+|---|---------|-----|--------|
+| F1 | Throttle release log read `consecutiveCommitFailures` **after** `set(0)` — always saw 0 | Read counter before reset | `6a90770` |
+| F2 | `throttleEnabled` was `volatile boolean` — reset via plain write, not atomic | `AtomicBoolean` + `getAndSet(false)` for atomic reset | `e9dae89` |
+| F3 | WALIndex `put()` — two concurrent calls for same key could interleave outside `byKey.compute`, leaving stale `bySeq` entries | `synchronized(byKey)` wraps entire `put()` body | `ef4aedc` |
+| F4 | Sentinel `oldSeq[0] = 0L` — real seq can be 0, so sentinel indistinguishable from valid seq | Sentinel changed to `0L` → `-1L` | `ef4aedc` (bundled with F3) |
+| F5 | `SecondaryOverflowJournal` RandomAccessFile leaked on normal KVStore shutdown | Journal promoted to instance field; `KVStore.doClose()` calls `close()` | `1e5b0a0` |
+
+### Tests
+
+Targeted suite (39 passing):
+```
+WALIndexTest (11) + WALTest (9) + WriteCoordinatorTest (11)
++ WriteCoordinatorThrottleLogTest (3) + WALWatermarkClusterHasTest
++ WALWatermarkMonotonicTest + WALEngineIntegrationTest
+```
+
+---
+
 ## Summary
 
-* **Phase 1: DONE**
+* **Phase 1: DONE** — Tier 1 correctness fixes (T1–T6) and Tier 1.5 audit follow-ups (F1–F5) implemented and tested (39 targeted tests passing). WALWatermark monotonicity, WALIndex O(log n), GroupCommit CAS race, WriteCoordinator double-fsync, bounded SecondaryOverflowJournal, engine-commit throttle, and all five audit follow-ups are closed.
 * **Phase 2: DONE** (`polyglotdb serve --hybrid` is the only outstanding sub-PR, see Phase-3 notes).
 * **Phase 3: DONE** as wire surface — `QueryServiceImpl` and `SubscriptionServiceImpl` confirmed present in `src/main/java/com/polyglotdb/grpc/`. Hybrid-mode CLI bridge PENDING.
 * **Phase 3.5: MISSING** — proto reserved, no DSL implementation.
