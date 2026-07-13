@@ -158,6 +158,8 @@ public class KVStore implements AutoCloseable {
      */
     private final SyncWorker syncWorker;
 
+    private SecondaryOverflowJournal secondaryOverflowJournal;
+
     /**
      * Thread on which SyncWorker runs.
      * Stored so we can join it during close().
@@ -345,6 +347,7 @@ public class KVStore implements AutoCloseable {
             this.secondaryQueue = new LinkedBlockingQueue<>(DEFAULT_SECONDARY_QUEUE_CAPACITY);
             try {
                 overflowJournal = new SecondaryOverflowJournal(dataDir);
+                this.secondaryOverflowJournal = overflowJournal;
             } catch (java.io.IOException e) {
                 throw new StorageException("Failed to create secondary overflow journal", e);
             }
@@ -1166,6 +1169,14 @@ public class KVStore implements AutoCloseable {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 logger.warn("Interrupted while waiting for sync worker");
+            }
+        }
+
+        if (secondaryOverflowJournal != null) {
+            try {
+                secondaryOverflowJournal.close();
+            } catch (Exception e) {
+                logger.warn("Error closing secondary overflow journal", e);
             }
         }
 
