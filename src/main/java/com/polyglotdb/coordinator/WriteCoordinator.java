@@ -97,7 +97,8 @@ public class WriteCoordinator {
 
     private final java.util.concurrent.atomic.AtomicLong consecutiveCommitFailures =
             new java.util.concurrent.atomic.AtomicLong(0);
-    private volatile boolean throttleEnabled = false;
+    private final java.util.concurrent.atomic.AtomicBoolean throttleEnabled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile long lastThrottleWarningAt = 0L;
 
     public WriteCoordinator(WAL wal, WALIndex walIndex, StorageEngine engine) {
@@ -193,7 +194,7 @@ public class WriteCoordinator {
         }
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled) {
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled.get()) {
                 try {
                     seq = wal.appendAsync(OperationType.PUT,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -290,7 +291,7 @@ public class WriteCoordinator {
         }
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled) {
+            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled.get()) {
                 try {
                     seq = wal.appendAsync(OperationType.DELETE,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -380,16 +381,15 @@ public class WriteCoordinator {
         if (primaryEngine instanceof com.polyglotdb.engine.EnginePersistenceContract epc) {
             try {
                 epc.commitAndBumpSeq(seq);
-                if (throttleEnabled) {
-                    long prior = consecutiveCommitFailures.get();
-                    throttleEnabled = false;
-                    consecutiveCommitFailures.set(0);
+                boolean wasThrottled = throttleEnabled.getAndSet(false);
+                if (wasThrottled) {
+                    long prior = consecutiveCommitFailures.getAndSet(0);
                     logger.info("Engine commit succeeded after {} consecutive failures — throttle released",
                             prior);
                 }
             } catch (com.polyglotdb.core.StorageException e) {
                 consecutiveCommitFailures.incrementAndGet();
-                throttleEnabled = true;
+                throttleEnabled.set(true);
                 long now = System.nanoTime();
                 if (now - lastThrottleWarningAt > java.util.concurrent.TimeUnit.SECONDS.toNanos(1)) {
                     logger.warn("Engine commitAndBumpSeq({}) failed (consecutive={}): {} — engaging per-write fsync throttle",
