@@ -98,8 +98,9 @@ public class WALIndex {
      * @param entry the WAL entry to index, must not be null
      */
     public void put(String key, WALEntry entry) {
+        synchronized (byKey) {
         boolean[] inserted = new boolean[1];
-        long[] oldSeq = new long[1];
+        long[] oldSeq = new long[]{-1L};
         byKey.compute(key, (k, existing) -> {
             if (existing == null) {
                 inserted[0] = true;
@@ -118,7 +119,7 @@ public class WALIndex {
         }
 
         long newSeq = entry.sequenceNumber();
-        if (oldSeq[0] != 0L) {
+        if (oldSeq[0] != -1L) {
             bySeq.remove(oldSeq[0], key);
         }
         bySeq.put(newSeq, key);
@@ -130,6 +131,7 @@ public class WALIndex {
                 "Call evictUpToSequence() when engine confirms applied entries.",
                 count.get(), maxEntries
             );
+        }
         }
     }
 
