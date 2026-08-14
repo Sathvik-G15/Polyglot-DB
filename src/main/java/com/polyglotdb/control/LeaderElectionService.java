@@ -214,7 +214,14 @@ public class LeaderElectionService implements AutoCloseable {
         if (isSynthetic) {
             return synthetic.currentLeaderId();
         }
-        return server.getStateMachine().getCurrentLeaderId();
+        // P0-4 fix reachability: read from Ratis's authoritative
+        // leader info (ControlPlaneServer.getCurrentLeaderId), NOT the
+        // in-memory LeaderOnlyStateMachine.currentLeaderId field which
+        // is only seeded at snapshot load and goes stale after the first
+        // leader rotation. Pre-fix, the x-polyglotdb-leader gRPC trailer
+        // and NotLeaderException.leaderId() could point at a pre-rotation
+        // leader forever.
+        return server.getCurrentLeaderId();
     }
 
     /**
@@ -295,7 +302,12 @@ public class LeaderElectionService implements AutoCloseable {
         }
         var sm = s.getStateMachine();
         long term = sm.getCurrentTerm();
-        String leader = sm.getCurrentLeaderId();
+        // P0-4 fix reachability: the leader id must come from Ratis's
+        // authoritative view (ControlPlaneServer.getCurrentLeaderId),
+        // not the stale in-memory SM field. The term stays sourced from
+        // the state machine; the leader id is what Ratis actually knows
+        // about the current election.
+        String leader = s.getCurrentLeaderId();
         boolean rawHeld = leader != null && leader.equals(config.nodeId());
         boolean held = rawHeld && ownsLease();
         return new com.polyglotdb.hybrid.HybridReplicationCoordinator.LeaderSnapshot(
