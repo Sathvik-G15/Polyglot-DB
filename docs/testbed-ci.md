@@ -1,5 +1,5 @@
 # Testbed / CI Invariant Map
-**Last Updated:** July 30, 2026 (revised)
+**Last Updated:** August 2026 (revised)
 
 > **Status:** Defaults recorded from Phase-4 plan documentation and
 > verified against the July 30 PR-10 through PR-13 sweep. Test counts
@@ -10,9 +10,9 @@
 
 | Profile | Purpose | Bar (measured, Windows) |
 | :--- | :--- | :--- |
-| `mvn test` (default) | unit + single-node adversarial. Phase-4 crash-window tests excluded by default (require `-Pphase4-tests`). Bench workload suite is **not excluded by surefire** when present; only `bench/ThroughputMicrobenchTest` exists today (4 cases). Excludes `integration/hybrid`. | **466 / 0 / 0 / 24** (measured August 1, 2026; PR-18 Phase-3 audit sweep added 19 net new tests across 4 files; PR-19 Phase-3 wire-up added 11 more across 2 files: HybridConfigTest +7, ServeCmdHybridBootstrapTest +4) |
-| `mvn -Phybrid-tests test` | adds `integration/hybrid` partition tests. | **481 / 0 / 0 / 24** (466 + 15 hybrid) |
-| `mvn -Pbenchmark test` | only `bench/*WorkloadTest` (currently only `ThroughputMicrobenchTest` is present; YCSB workloads not yet built). | **4 / 0 / 0 / 0** (measured July 30, 2026) |
+| `mvn test` (default) | unit + single-node adversarial. Phase-4 crash-window tests excluded by default (require `-Pphase4-tests`). Bench workload suite is **not excluded by surefire** when present; only `bench/ThroughputMicrobenchTest` exists today (4 cases). Excludes `integration/hybrid`. | **522 / 0 / 0 / 24** (measured August 7, 2026 in `target/full-suite.log`; supersedes the 466 figure from the August 1 snapshot) |
+| `mvn -Phybrid-tests test` | adds `integration/hybrid` partition tests. | **481 / 0 / 0 / 24** (466 + 15 hybrid, measured August 1) |
+| `mvn -Pbenchmark test` | runs `bench/ycsb/*WorkloadTest` (the 5 named YCSB workloads). `bench/ThroughputMicrobenchTest` also runs under the default profile. | **5 / 0 / 0 / 0** (the 5 YCSB workloads; `ThroughputMicrobenchTest` is an additional 4 under the default run) |
 | `mvn -Pphase4-tests test` | enables `-Dtest.mode=true` for crash-window tests. | runs `integration/phase4/Crashes*Test` + `CrashesWALTruncatorTest` |
 
 ## Surefire configuration
@@ -80,10 +80,11 @@ Notes from the plan text:
 | Phase-4 WAL | `WalRetentionShrinkTest`, `WalBackpressureTest`, `WalGcNoOomTest` (not present) | default (not yet in tree) |
 | Phase-4 bench | `bench/*WorkloadTest` (not present) | runs by default + `-Pbenchmark` profile (not yet in tree) |
 
-## Defaults summary (measured, August 1, 2026)
+## Defaults summary (measured, August 2026)
 
-> Default profile (`mvn test`) → **466 passing, 24 platform-skipped**.
-> The 24 skips are:
+> Default profile (`mvn test`) → **522 passing, 24 platform-skipped**
+> (measured August 7, 2026 in `target/full-suite.log`; the August 1
+> snapshot cited 466). The 24 skips are:
 > * `LMDBEngineTest` (Windows hosts where lmdb-java direct-buffer
 >   support is unavailable; PR-10 removed the underlying double-commit
 >   bug, but the test environment still can't open LMDB on this host).
@@ -96,21 +97,26 @@ Notes from the plan text:
 > double-commit bug.
 >
 > `-Phybrid-tests` profile in WSL → **481 passing, 24 skipped** (466
-> default + 15 `integration/hybrid/*Test`). `PartitionAndLeaseTest`
-> suite runtime reduced from 62 s to 46 s after PR-17 Action 4
-> (3-node → 2-node for the 4 partition-free tests).
+> default + 15 `integration/hybrid/*Test`, measured August 1).
+> `PartitionAndLeaseTest` suite runtime reduced from 62 s to 46 s after
+> PR-17 Action 4 (3-node → 2-node for the 4 partition-free tests).
 >
-> `-Pbenchmark` profile → **4 passing** (only
-> `bench/ThroughputMicrobenchTest` is present today — the 5 named YCSB
-> workloads from the plan text are tracked as Phase-4 follow-up).
+> `-Pbenchmark` profile → the 5 named YCSB workloads under
+> `bench/ycsb/*WorkloadTest` (**WriteHeavy / ReadHeavy / RangeHeavy /
+> Mixed / PartitionChurn**), each writing per-op + summary CSVs via
+> `-Dpolyglotdb.ycsb.csvDir` (default `target/ycsb-csv`).
+> `bench/ThroughputMicrobenchTest` (4 cases) is a separate v0 regression
+> bench that also runs under the default profile. (Aug-14 reconcile:
+> earlier text claimed the 5 YCSB workloads were not yet built — they
+> are present.)
 
 > **Audit note:** Test counts are **measured**, not plan-text claims.
-> Plan text said 414/443/5; actual is 466/481/4. The PR-17 Actions 1–8
-> sweep added 20 tests; Action 7 un-skipped 1 stale `@Disabled`; the
-> PR-18 Phase-3 audit sweep added 19; the PR-19 Phase-3 wire-up added
-> 11 more (HybridConfigTest +7, ServeCmdHybridBootstrapTest +4).
-> The plan-claimed 5 bench workloads collapse to the 4 in
-> `ThroughputMicrobenchTest` today. Run `mvn test` to obtain the
+> Plan text said 414/443/5; the August 1 snapshot measured 466/481
+> (default + hybrid). The PR-17 Actions 1–8 sweep added 20 tests;
+> Action 7 un-skipped 1 stale `@Disabled`; the PR-18 Phase-3 audit
+> sweep added 19; the PR-19 Phase-3 wire-up added 11 more
+> (HybridConfigTest +7, ServeCmdHybridBootstrapTest +4). The August 7
+> run measures 522 default-pass / 24 skip. Run `mvn test` to obtain the
 > actual count for this snapshot.
 
 For invariant definitions see `./invariants-phase2.md` (I1–I9) and

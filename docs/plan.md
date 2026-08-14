@@ -134,7 +134,7 @@
 | Phase 2 | Hybrid Leader Election + Fenced Mesh Replication | ✅ Complete in code |
 | Phase 3 | External API Layer (`gRPC: Put/Get/Delete/Exists/RangeScan/PatternQuery` + `Cluster.Status` + `Subscription.Subscribe` + `polyglotdb serve`) | ✅ **COMPLETE** — proto defines all 8 RPCs; `KVStoreServiceImpl`, `QueryServiceImpl`, `SubscriptionServiceImpl`, `GrpcServer` (TLS-aware) present; `polyglotdb serve` wired for single-node + hybrid (`--hybrid --hybrid-config=<path>`); `HybridConfig.load(Properties/Path)` factory reads `cluster.conf`-style properties and constructs `ControlPlaneConfig` + `ReplicationConfig` end-to-end. |
 | Phase 3.5 | Server‑Side Filter DSL (`query/expr/*.java`, `FilterExpr`, FILTER on `RangeScan`/`PatternQuery`) | ✅ **COMPLETE** — `query/expr/ExprLexer|ExprParser|ExprAST|ExprEvaluator|ExprCompiler|ExprException` present; `FilterExpr` proto message defined (field 10 on both requests); `QueryServiceImpl.rangeScan`/`patternQuery` compile the filter at the entry boundary and evaluate per row; `value_as_string` gate enforced at evaluate time; 52 tests pass (ExprTest 27 / FilterDeterminismTest 7 / FilterRangeScanTest 14 / FilterPatternQueryTest 4). |
-| Phase 4 | Operational Hardening (`FaultHook` + crash‑window tests + YCSB benchmarks) | ⚠️ **PARTIAL** — `FaultHook` + 6/7 window tests present; `bench/` package and remaining crash-window tests absent |
+| Phase 4 | Operational Hardening (`FaultHook` + crash‑window tests + YCSB benchmarks) | ⚠️ **PARTIAL** — `FaultHook` + 6/7 window tests present; `bench/ycsb/` **present** with all 5 named workloads + HdrHistogram capture (see `-Pbenchmark` row below); the remaining crash-window tests (`TruncationCrashTest`, `EpochUpdateCrashTest`, `StalePeerResyncCrashTest`, `StalePeerFullSnapshotResyncTest`) and `WalBackpressureTest`/`WalGcNoOomTest` are absent. |
 | **Tier 1** | 6 correctness fixes (WALWatermark monotonicity, WALIndex O(n)→O(log n), GroupCommit CAS race, WriteCoordinator WalMode dispatch, SecondaryOverflowJournal, engine-commit throttle) | ✅ Complete in code + tests (`c02c966`, `f3c1642`, `7e91bb1`, `1e75b90`, `1302dce`) |
 | **Tier 1.5** | 5 audit follow‑ups (F1–F5: counter reset, throttle flag atomicity, WALIndex race, sentinel, KVStore close) | ✅ Complete in code + tests (`6a90770`, `e9dae89`, `ef4aedc`, `1e5b0a0`) |
 | **Tier 2** | 4 audit follow‑ups (PR-10 LMDB double-commit, PR-11 HashEngine LRU loadFromDisk, PR-12 WalModeSelector wiring, PR-13 WriteCoordinator effectiveMode default) | ✅ Complete in code (July 30, 2026) |
@@ -166,9 +166,15 @@
   `PartitionAndLeaseTest` suite runtime reduced from 62 s to 46 s
   after Action 4 (3-node → 2-node for the 4 partition-free tests).
 * `-Pbenchmark` profile → **5** workloads with HdrHistogram CSV —
-  `bench/` package is currently a single
-  `ThroughputMicrobenchTest` (4 cases) instead of the 5 named YCSB
-  workloads planned. Tracked as Phase-4 follow-up.
+  `bench/ycsb/` contains all 5 named YCSB workloads
+  (`WriteHeavyWorkloadTest` / `ReadHeavyWorkloadTest` /
+  `RangeHeavyWorkloadTest` / `MixedWorkloadTest` (50/35/15 locked) /
+  `PartitionChurnWorkloadTest`) plus harness classes
+  (`ZipfianKeyGen`, `WorkloadDefinition`, `OperationHistograms`,
+  `WorkloadRunner`, `WorkloadReport`). The older
+  `bench/ThroughputMicrobenchTest` (4 cases) remains as the v0
+  regression bench. (Aug-14 reconcile: earlier text claimed the
+  `bench/` package was a single test; the YCSB suite has since landed.)
 
 > **August 1, 2026 update (PR-19, Phase-3 wire-up):**
 > Closed the Phase-3 CLI bridge gap. Three changes:
@@ -250,11 +256,12 @@ AST depth ≤ 256, synchronized `LinkedHashMap` LRU cache (max 256),
   same `(key,value)` stream in identical order.
 * **WAL stress.** `WalRetentionShrinkTest` (5 cases), `WalBackpressureTest`
   (4 cases), `WalGcNoOomTest` (1 case).
-* **YCSB-style benchmarks.** `bench/` package with ZipfianKeyGen
-  (50 000 keys, deterministic seed), HdrHistogram latency capture, per‑workload
+* **YCSB-style benchmarks.** ✅ **Delivered** — `bench/ycsb/` with `ZipfianKeyGen`
+  (deterministic seed), HdrHistogram latency capture, per‑workload
   + summary CSV writers. Five JUnit suites under `-Pbenchmark`:
   `WriteHeavyWorkloadTest`, `ReadHeavyWorkloadTest`, `RangeHeavyWorkloadTest`,
   `MixedWorkloadTest` (50/35/15 — locked), `PartitionChurnWorkloadTest`.
+  (Aug-14 reconcile: previously listed as planned/absent.)
 
 For the invariant definitions see `./invariants-phase2.md` (I1–I9) and
 `./invariants-phase4.md` (I10–I15 + §4.4).
@@ -321,13 +328,13 @@ Netty Mesh (Data Plane)
 | Server-side predicate push-down | ✅ Delivered (`./phase-3.5-filter-dsl.md` — Phase 3.5 wired into `RangeScan`/`PatternQuery`) |
 | Cross-engine identical output | ✅ Delivered (`FilterDeterminismTest` verifies identical filtered stream across stores) |
 | `value_as_string` eval gate | ✅ Delivered (`ExprEvaluator` throws `EVAL_GATE_VIOLATION` when `value_is_utf8=false`; covered by `ExprTest` + `FilterRangeScanTest`) |
-| WAL truncation atomicity | ❌ Planned (`./invariants-phase4.md` I10 — Phase 4 not yet in code) |
-| Epoch persistence atomicity | ❌ Planned (`./invariants-phase4.md` I11) |
-| Stale-peer full resync correctness | ❌ Planned (`./invariants-phase4.md` I12) |
-| No partial apply after crash window | ❌ Planned (`./invariants-phase4.md` I13) |
+| WAL truncation atomicity | ✅ Delivered (`./invariants-phase4.md` I10 — `WALTruncator` tmp→fsync→ATOMIC_MOVE; 3 FaultHook windows + `CrashesWALTruncatorTest`) |
+| Epoch persistence atomicity | ✅ Delivered (`./invariants-phase4.md` I11 — `EpochStore` tmp→fsync→ATOMIC_MOVE; 3 FaultHook windows + `CrashesEpochStoreTest`) |
+| Stale-peer full resync correctness | ⚠️ Partial (`./invariants-phase4.md` I12 — `NoOpSnapshotTransfer` stub wired; full snapshot-transfer tests absent) |
+| No partial apply after crash window | ⚠️ Partial (`./invariants-phase4.md` I13 — FaultHook `SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP` wired; dedicated crash test absent) |
 | Backpressure correctness under failure | ❌ Planned (`./invariants-phase4.md` I14) |
 | Bounded memory under GC pressure | ❌ Planned (`./invariants-phase4.md` I15) |
-| YCSB-style benchmark coverage | ❌ Planned (`./invariants-phase4.md` §4.4) |
+| YCSB-style benchmark coverage | ✅ Delivered (`./invariants-phase4.md` §4.4 — `bench/ycsb/` 5 workloads run via `-Pbenchmark`; HdrHistogram CSV capture) |
 
 ---
 

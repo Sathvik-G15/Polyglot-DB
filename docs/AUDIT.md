@@ -27,8 +27,8 @@ plus the August-1 Phase-2 hardening pass (Actions 1–8, see
 | Phase 1 — Multi-Engine Core | **DONE** |
 | Phase 2 — Hybrid Leader Election + Fenced Mesh | **DONE** |
 | Phase 3 — External API Layer (gRPC) | **DONE** — proto + 8 RPCs + `KVStoreServiceImpl` + `QueryServiceImpl` + `SubscriptionServiceImpl` + `GrpcServer` (TLS-aware) + `polyglotdb serve` (single-node + hybrid). Phase-3 wire-up PR-19 closed the `HybridConfig.load(Properties)` gap that previously caused `ServeCmd.openStore` to throw `IllegalStateException` for `--hybrid`. |
-| Phase 3.5 — Server-Side Filter DSL | **DONE** — `query/expr/{ExprLexer,ExprParser,ExprAST,ExprEvaluator,ExprCompiler,ExprException}` present; `FilterExpr` proto message defined on field 10 of `RangeScanRequest`/`PatternQueryRequest`; `QueryServiceImpl.rangeScan`/`patternQuery` compile the filter at the entry boundary (maps `ExprException` → `INVALID_ARGUMENT`) and evaluate per row; `value_as_string` gate enforced at evaluate time; 52 tests pass (ExprTest 27 / FilterDeterminismTest 7 / FilterRangeScanTest 14 / FilterPatternQueryTest 4). Full suite 518 pass, 24 platform-skipped. |
-| Phase 4 — Operational Hardening | **PARTIAL PROGRESS** — FaultHook + 6/7 windows + WAL truncator wired; crash-window tests present (`CrashesEpochStoreTest`, `CrashesWALTruncatorTest`). Performance tuning landed in this cycle: RocksDB bloom filter + 65536 maxOpenFiles + dynamic LRU cache, WAL group commit (2ms / 1000-entry window), WAL StampedLock replaced class monitor, WALIndex O(log n) eviction via ConcurrentSkipListMap. **PR-12/13 (July 30) wired `WalModeSelector` in every `KVStore` constructor** so the group-commit worker actually engages in production (pre-fix the selector machinery was unreachable). `bench/ThroughputMicrobenchTest` exercises 4 regression asserts (431 tests pass, 25 platform-skipped). |
+| Phase 3.5 — Server-Side Filter DSL | **DONE** — `query/expr/{ExprLexer,ExprParser,ExprAST,ExprEvaluator,ExprCompiler,ExprException}` present; `FilterExpr` proto message defined on field 10 of `RangeScanRequest`/`PatternQueryRequest`; `QueryServiceImpl.rangeScan`/`patternQuery` compile the filter at the entry boundary (maps `ExprException` → `INVALID_ARGUMENT`) and evaluate per row; `value_as_string` gate enforced at evaluate time; 52 tests pass (ExprTest 27 / FilterDeterminismTest 7 / FilterRangeScanTest 14 / FilterPatternQueryTest 4). Full suite 522 pass, 24 platform-skipped (last measured `mvn test`, `target/full-suite.log`, Aug 7 2026 — earlier docs claimed 518; see the Aug-14 reconcile note below). |
+| Phase 4 — Operational Hardening | **PARTIAL PROGRESS** — FaultHook + 6/7 windows + WAL truncator wired; crash-window tests present (`CrashesEpochStoreTest`, `CrashesWALTruncatorTest`). Performance tuning landed in this cycle: RocksDB bloom filter + 65536 maxOpenFiles + dynamic LRU cache, WAL group commit (2ms / 1000-entry window), WAL StampedLock replaced class monitor, WALIndex O(log n) eviction via ConcurrentSkipListMap. **PR-12/13 (July 30) wired `WalModeSelector` in every `KVStore` constructor** so the group-commit worker actually engages in production (pre-fix the selector machinery was unreachable). `bench/ThroughputMicrobenchTest` exercises 4 regression asserts. The §4.4 YCSB `bench/ycsb` suite is now present too (see §4.4 row). |
 | Phase 5 — Ratis data plane | **DEFERRED-DESIGN** — QuorumTracker / `WALWatermark.clusterHas(seq)` predicate implemented and tested (7 clusterHas cases pass), gRPC sticky-read RPC with `last_ack_seq` field wired to redirect-on-divergence. Full data-plane integration pending runbook. |
 | M3 — Hybrid vault (5 multi-node tests under `-Phybrid-tests`) | **PARTIAL** — 5 hybrid tests exist; 15 claimed in plan text was aspirational. |
 | Phase 7 — Boss transition + sticky-read redirect | gRPC trailer `x-polyglotdb-leader` redirected via `FAILED_PRECONDITION` when `clusterHas(last_ack_seq)==false`. Boss-handoff streaming-notification pending. |
@@ -51,16 +51,25 @@ plus the August-1 Phase-2 hardening pass (Actions 1–8, see
 
 **Post-fix notes (cross-ref `flaws-phase1-phase2.md`):**
 
-* `WriteCoordinator.put`/`delete` now run engine `commitAndBumpSeq`
-  followed by `walIndex.evictUpToSequence(seq)` (PR-4). The protocol
-  documented in `RocksDBEngine.java` and `WriteCoordinator` is now
-  enforced; the old "unbounded WALIndex growth" bug no longer exists.
+* `WriteCoordinator.put`/`delete` now advance the engine applied-seq
+  (`advanceAppliedSeq(seq)`) and call `walIndex.evictUpToSequence(seq)`
+  after every sequenced write (PR-4). The durable sidecar commit for the
+  primary engine runs asynchronously via `EngineSidecarCommitter`; the
+  WAL remains the single source of durability and the sidecar only
+  persists the applied-seq watermark. The protocol documented in
+  `RocksDBEngine.java` and `WriteCoordinator` is now enforced; the old
+  "unbounded WALIndex growth" bug no longer exists. (Aug-14 reconcile:
+  earlier text said the write path ran `commitAndBumpSeq` directly — it
+  runs `advanceAppliedSeq` + eviction, with the durable persist off the
+  hot path.)
 * `WAL.append(op, key, value, leaderEpoch)` now stamps the epoch all the
   way to disk (PR-4 follow-up), so hybrid-mode replay reads back epoch>0.
 * `WAL.minAvailableSeq()` was historically `entriesCache.get(0).seq()`;
-  the truncator is now wired (PR-3) but `minAvailableSeq` is not actively
-  called outside tests — leaving it as-is. Once the peer-PULL path
-  consumes `minAvailableSeq`, the semantics line up automatically.
+  the truncator is now wired (PR-3) and `minAvailableSeq` IS actively
+  consumed by the peer-PULL path (`ReplicationManagerImpl.java:613`
+  stale-peer floor check), so its semantics over shard `cachedFloor()`
+  line up end-to-end. (Aug-14 reconcile: earlier text claimed it was
+  not called outside tests.)
 * **PR-10 — `LMDBEngine.put` double-commit removed.** Pre-fix
   `LMDBEngine.put` called `txn.commit()` twice inside the
   `try-with-resources` block; the second hit a closed transaction,
@@ -121,7 +130,7 @@ plus the August-1 Phase-2 hardening pass (Actions 1–8, see
 | `HybridConfig` | DONE |
 | `PartitionGate` test seam | DONE |
 | `MarkLocalAndPush` (push-after-stamp) | DONE |
-| `StaleLeaderObserver` + `Sl4jStaleLeaderObserver` + `StaleLeaderEvent` | DONE |
+| `StaleLeaderObserver` + `Slf4jStaleLeaderObserver` + `StaleLeaderEvent` | DONE |
 | `HybridClusterHarness` (port randomisation, single-peer synthetic) | DONE |
 | `MultiNodeRatisHarness` (real Ratis, 3+ node, same-JVM) | DONE (new in PR-7) |
 | Multi-node partition tests under `-Phybrid-tests` | PARTIAL — 5 tests present; the plan-claimed "15 hybrid vault tests" is preserved wording in docs but only 5 exist. |
@@ -235,8 +244,9 @@ Eight hardening actions applied on top of P2-Bug1..P2-Bug4:
   `BoundedPushQueue<T>` helper wraps a `LinkedBlockingQueue` with a
   non-blocking offer, a drop counter, and a rate-limited WARN. The
   push loop in `ReplicationManagerImpl.start()` now offers push tasks
-  to per-peer bounded queues; a daemon worker pool (size 2 by
-  default) drains the queues round-robin. A slow peer therefore
+  to per-peer bounded queues; a daemon worker pool (up to 2 workers,
+  `min(2, max(1, peers))` — a single-peer cluster gets 1) drains the
+  queues round-robin. A slow peer therefore
   cannot stall other peers (was: single-thread scheduler serialized
   everything). On overflow the offer is a no-op + rate-limited WARN,
   never a block. `stop()` shuts down both the scheduler and the
@@ -286,8 +296,11 @@ PR-18 for the detailed write-ups.
   or missing `.ratis-group-id`, silently rebinding the node to a
   fresh cluster (defeating **I9**). Post-fix: `RandomAccessFile` +
   `getFD().sync()` before atomic rename; portable best-effort
-  parent-dir fsync via `Files.getFileStore(...).force(true)` (with
-  Windows-safe fallback).
+  post-rename durability via `FileChannel.force(true)` (with
+  Windows-safe fallback). (Aug-14 reconcile: earlier text described
+  the dir-fsync as `Files.getFileStore(...).force(true)`; the code
+  re-fsyncs the renamed file's channel, which `EpochStore` documents
+  as more portable than dir fsync on Windows.)
 * **P0-2 (`hybrid/HybridConfig.java`)** — added `public void
   validate()` that enforces (1) `nodeId` equality between
   `ControlPlaneConfig` and `ReplicationConfig`, (2) control-plane
@@ -304,7 +317,11 @@ PR-18 for the detailed write-ups.
   stale-in-memory `LeaderOnlyStateMachine.currentLeaderId` field.
   Pre-fix, the leader-id trailer returned to clients and embedded in
   `NotLeaderException` could be the **old** leader id forever after
-  the first rotation.
+  the first rotation. (Aug-14 reconcile: the original fix landed only
+  on `ControlPlaneServer`; the production facade
+  `LeaderElectionService.currentLeaderId()` / `snapshot()` still read
+  the stale SM field, so the bug remained live on the trailer path.
+  Both reads now delegate to `ControlPlaneServer.getCurrentLeaderId()`.)
 * **P0-5 (`control/ControlPlaneProperties.java`)** — every setter
   now runs under `synchronized(this)`, eliminating the cross-field
   read race; `public void validate()` exposed for explicit re-check
@@ -320,8 +337,8 @@ PR-18 for the detailed write-ups.
   through `BoundedPushQueue` (Action 5 back-pressure contract). The
   pre-fix direct scheduler dispatch meant a slow peer's RPC could
   block the scheduler thread, stalling the entire push pipeline.
-  Also added `totalPushDrops` process-wide counter exposed via
-  `totalPushDropsForTest()`.
+  Also added `totalPushDrops` counter (per-instance, not a
+  process-wide static) exposed via `totalPushDropsForTest()`.
 * **P1 fixes:** `KVStore.doClose()` reordered (peerConn first, then
   replication manager, then truncator — the watermark must be
   quiescent before truncation); `walWatermark.setMyAppliedSeq` moved
@@ -399,8 +416,9 @@ Eight hardening actions applied on top of P2-Bug1..P2-Bug4:
   `BoundedPushQueue<T>` helper wraps a `LinkedBlockingQueue` with a
   non-blocking offer, a drop counter, and a rate-limited WARN. The
   push loop in `ReplicationManagerImpl.start()` now offers push tasks
-  to per-peer bounded queues; a daemon worker pool (size 2 by
-  default) drains the queues round-robin. A slow peer therefore
+  to per-peer bounded queues; a daemon worker pool (up to 2 workers,
+  `min(2, max(1, peers))` — a single-peer cluster gets 1) drains the
+  queues round-robin. A slow peer therefore
   cannot stall other peers (was: single-thread scheduler serialized
   everything). On overflow the offer is a no-op + rate-limited WARN,
   never a block. `stop()` shuts down both the scheduler and the
@@ -497,14 +515,26 @@ This phase landed in August 2026. The contract is locked in
 | I13 — No partial apply after crash window | PARTIAL | `SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP` FaultHook is wired in `ReplicationManagerImpl.onPushReceived`. No `StalePeerResyncCrashTest` class — but `integration/phase4/CrashesEpochStoreTest` and `CrashesWALTruncatorTest` (3+3 cases) do exercise the analogous windows. |
 | I14 — Backpressure correctness under failure | PARTIAL | `FailingStorageEngine` exists; `WalBackpressureTest` is missing. Existing tests cover retry on transient/persistent failure. |
 | I15 — Bounded memory under GC pressure | MISSING | `WalGcNoOomTest` is absent. |
-| §4.4 YCSB-style benchmarks | MISSING | `bench/` package absent. HdrHistogram dep is on the classpath and unused. |
+
+> **Aug-14, 2026 reconcile note (audit of this snapshot).** This
+> document previously claimed `bench/` was absent and HdrHistogram
+> unused (the §4.4 row and the "Absent tests" section below). Static
+> review of the tree found `src/test/java/com/polyglotdb/bench/ycsb/`
+> **present** with all five workloads, `bench/ThroughputMicrobenchTest`,
+> and `bench/ThreadDumpDiagnostic`, with HdrHistogram actively imported
+> in `OperationHistograms`. The claims below that reference those
+> items as absent are superseded by the corrected rows above. Measured
+> full-suite count on this host is **522 passing / 24 skipped**
+> (`target/full-suite.log`, Aug 7), not the 518/537 cited elsewhere in
+> this document (those reflect earlier snapshots).
+| §4.4 YCSB-style benchmarks | **DONE** — `bench/ycsb/` package present with all five named workloads (`WriteHeavyWorkloadTest` 10/85/5, `ReadHeavyWorkloadTest` 85/5/10, `RangeHeavyWorkloadTest` 30/10/60, `MixedWorkloadTest` 50/35/15 locked, `PartitionChurnWorkloadTest` 50/35/15) + harness (`ZipfianKeyGen`, `WorkloadDefinition`, `OperationHistograms`, `WorkloadRunner`, `WorkloadReport`). HdrHistogram is used (`OperationHistograms`). Runs via `-Pbenchmark` (see testbed-ci). Historical note: earlier audits marked this row MISSING; the package landed after those snapshots (see the Aug-14 reconcile note below). |
 
 ### Wiring evidence (already in production code paths, confirmed by grep)
 
 * `testutil/FaultHook.java`: 7 `Window` constants; `Action.RECORD_ONLY / PAUSE / CRASH / HARD_EXIT`; producer-side `Boolean.getBoolean("test.mode")` short-circuit; reflective `assertTestMode` lockout. `Action.CRASH` throws `CrashException`; `Action.HARD_EXIT` calls `System.exit(86)`.
 * `replication/control/EpochStore.java:145-167` — 3 FaultHook sites (`BEFORE_FSYNC / BEFORE_RENAME / BEFORE_INMEM_FLIP`).
 * `replication/log/WALTruncator.java` — 3 FaultHook sites (`BEFORE_FSYNC / BEFORE_RENAME / BEFORE_LAST_TRUNCATED_BUMP`).
-* `replication/ReplicationManagerImpl.java:291-292` — 1 FaultHook site (`SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP`).
+* `replication/ReplicationManagerImpl.java:568` — 1 FaultHook site (`SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP`; Aug-14 reconcile: the earlier "291-292" line ref predates the file growing).
 
 ### Phase-4 tests present
 
@@ -538,12 +568,17 @@ Both gated on `-Dtest.mode=true`, wired in `pom.xml` via the
 
 ### Absent tests (planned but not built)
 
-* `bench/WriteHeavyWorkloadTest`, `bench/ReadHeavyWorkloadTest`, `bench/RangeHeavyWorkloadTest`, `bench/MixedWorkloadTest`, `bench/PartitionChurnWorkloadTest` — YCSB harness (§4.4).
+> **Aug-14 reconcile:** `bench/WriteHeavyWorkloadTest`,
+> `bench/ReadHeavyWorkloadTest`, `bench/RangeHeavyWorkloadTest`,
+> `bench/MixedWorkloadTest`, `bench/PartitionChurnWorkloadTest` are
+> **present** (under `bench/ycsb/`), not absent — see the §4.4 row. The
+> entries below that marked them "planned but not built" are stale.
+
 * `wal/WalBackpressureTest`, `wal/WalRetentionShrinkTest`, `wal/WalGcNoOomTest` — backpressure/retention/GC invariants (I14, partial I15).
 * `integration/hybrid/StalePeerResyncCrashTest`, `integration/hybrid/StalePeerFullSnapshotResyncTest`, `integration/hybrid/TruncationCrashTest`, `integration/hybrid/EpochUpdateCrashTest` — present-day gap; `integration/phase4/Crashes*Test` covers the analogous structural windows.
 * `query/expr/ExprTest`, `query/expr/FilterDeterminismTest` — Phase 3.5.
 * `grpc/FilterRangeScanTest`, `grpc/FilterPatternQueryTest`, `grpc/GrpcTcpE2ETest` — Phase 3.5 + TCP E2E.
-* `KVStoreBuilderValidationTest.localOnlyEnginesArePermitted` — `@Disabled` due to a pre-existing LMDB-direct-buffer incompatibility on Windows hosts (unrelated to recent changes).
+* `KVStoreBuilderValidationTest.localOnlyEnginesArePermitted` — was `@Disabled` due to a pre-existing LMDB-direct-buffer incompatibility; since re-enabled (PR-17 Action 7) it is no longer annotated. This bullet is historical only.
 
 ---
 
@@ -556,7 +591,7 @@ Both gated on `-Dtest.mode=true`, wired in `pom.xml` via the
 | Netty `4.1.108.Final` | YES | YES (`network/*`, replication transport) |
 | Apache Ratis `2.5.1` (`ratis-server`, `ratis-netty`, `ratis-grpc`) | YES | YES (`ControlPlaneServer`, `LeaderOnlyStateMachine`, `MultiNodeRatisHarness`) |
 | gRPC (`grpc-netty-shaded`, `grpc-protobuf`, `grpc-stub`, `protobuf-java`) | YES | YES (`grpc/KVStoreServiceImpl`, `QueryServiceImpl`, `SubscriptionServiceImpl`, `GrpcServer`) |
-| HdrHistogram `2.1.12` | YES | NO (bench/ package absent) |
+| HdrHistogram `2.1.12` | YES | YES (`bench/ycsb/OperationHistograms`) |
 | SLF4J + Logback | YES | YES |
 | JUnit 5.10 + Awaitility 4.2 + AssertJ 3.24 | YES | YES |
 
@@ -623,9 +658,9 @@ WALIndexTest (11) + WALTest (9) + WriteCoordinatorTest (11)
 * **Phase 2: DONE** (`polyglotdb serve --hybrid` is the only outstanding sub-PR, see Phase-3 notes).
 * **Phase 3: COMPLETE** — proto + 8 RPCs + `KVStoreServiceImpl` + `QueryServiceImpl` + `SubscriptionServiceImpl` + `GrpcServer` (TLS-aware) + `polyglotdb serve` (single-node + hybrid). Phase-3 wire-up PR-19 closed the `HybridConfig.load(Properties)` gap that previously caused `ServeCmd.openStore` to throw `IllegalStateException` for `--hybrid`.
 * **Phase 3.5: DONE** — `query.expr.*` implemented and wired into `RangeScan`/`PatternQuery`; `FilterExpr` proto defined; 52 tests pass.
-* **Phase 4: PARTIAL-DONE for performance** — FaultHook + 6/7-window tests + atomic timeouts all present. Performance tuning landed: WAL group commit, KVStore StampedLock, WALIndex O(log n), RocksDB block cache + bloom filter. `ThroughputMicrobenchTest` provides regression asserts (390 tests pass).
+* **Phase 4: PARTIAL-DONE for performance** — FaultHook + 6/7-window tests + atomic timeouts all present. Performance tuning landed: WAL group commit, KVStore StampedLock, WALIndex O(log n), RocksDB block cache + bloom filter. `ThroughputMicrobenchTest` provides regression asserts.
 * **Phase 5/6 (cluster correctness): scaffolded** — `WALWatermark.clusterHas(seq)` (7 cases), gRPC sticky-read RPC with `last_ack_seq` traffic + leader-id trailer on redirect.
-* **Phase 7–12: deferred** — full bench framework (5 named workloads), WAL segments, scan cursors, HdrHistogram metrics integration are pending. The current `ThroughputMicrobenchTest` is the v0 stand-in.
+* **Phase 7–12: deferred** — WAL segments, scan cursors, and further HdrHistogram metrics integration are pending. (Aug-14 reconcile: the full bench framework with all 5 named YCSB workloads is **present** under `bench/ycsb/`; the earlier "pending" wording predates that landing. `ThroughputMicrobenchTest` remains the v0 stand-in for the older inline bench.)
 
 For the per-finding list (`A`–`Z`) closed in this PR sweep, see
 `flaws-phase1-phase2.md`.
@@ -649,7 +684,7 @@ Achieve ack-after-buffer throughput (10×+ lift) while preserving 100% durabilit
 * `KVStore` — `walModeSelector.setClusterSizeSupplier(() -> clusterSize)` — both legacy and hybrid paths
 
 ### Tests
-* `QuorumAckTest` — **15 unit tests** (was 6 in PR-1; PR-2 added 9 — waiter coalescing on the same seq, zero / negative `minAckCount` short-circuit, unknown-peer ack no-op, higher-seq ack wakes lower-seq waiter, single ack wakes waiters across multiple seqs, zero-seq ack doesn't satisfy seq>=1 waiter, no-replay of pre-existing acks, consumed-ack doesn't carry over to a later waiter, BinaryMessage ack round-trip). Covers the wait/ack state machine, distinct-peer counting, coalesced ack seq>target, zero-timeout short-circuit, and timeout path. Total suite: 537 pass, 0 fail, 24 skip.
+* `QuorumAckTest` — **15 unit tests** (was 6 in PR-1; PR-2 added 9 — waiter coalescing on the same seq, zero / negative `minAckCount` short-circuit, unknown-peer ack no-op, higher-seq ack wakes lower-seq waiter, single ack wakes waiters across multiple seqs, zero-seq ack doesn't satisfy seq>=1 waiter, no-replay of pre-existing acks, consumed-ack doesn't carry over to a later waiter, BinaryMessage ack round-trip). Covers the wait/ack state machine, distinct-peer counting, coalesced ack seq>target, zero-timeout short-circuit, and timeout path. Total suite: 522 pass, 0 fail, 24 skip (last measured `mvn test`, `target/full-suite.log` Aug 7; the 537 figure cited in earlier snapshots was not reproduced — see the Aug-14 reconcile note).
 * `QuorumClusterThroughputTest` (new in PR-2) — 2 multi-node throughput micro-benchmarks (`three_node_quorum_cluster_throughput`, `five_node_quorum_cluster_throughput`) — drive a 90/10 write-heavy YCSB-shaped workload against the leader of an in-process N-node cluster via the `QuorumClusterHarness`. Asserts cluster convergence (every follower has the data after the run), read-your-writes, and a catastrophic-regression throughput floor.
 * Full suite passes (`mvn test`).
 
