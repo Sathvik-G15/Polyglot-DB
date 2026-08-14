@@ -166,8 +166,17 @@ public class LeaderOnlyStateMachine extends BaseStateMachine {
         Path target = snapshotDirFor(index);
         Files.createDirectories(target);
 
+        // Phase-2 audit fix (P2-Bug4): capture currentTerm ONCE at the
+        // top so the snapshot meta file and the in-memory lastApplied
+        // TermIndex agree on the term. Pre-fix, four separate reads of
+        // {@code currentTerm.get()} were interleaved with {@code votedId}
+        // and {@code currentLeaderId} reads, allowing a term advance
+        // mid-snapshot to leave the meta file at the old term while the
+        // in-memory record was at the new term.
+        long termAtSnapshot = currentTerm.get();
+
         Properties meta = new Properties();
-        meta.setProperty(KEY_TERM,       String.valueOf(currentTerm.get()));
+        meta.setProperty(KEY_TERM,       String.valueOf(termAtSnapshot));
         meta.setProperty(KEY_LEADER_ID,   String.valueOf(currentLeaderId.get()));
         meta.setProperty(KEY_VOTED_ID,    String.valueOf(votedId.get()));
         meta.setProperty(KEY_LAST_INDEX,  String.valueOf(index));
@@ -175,12 +184,12 @@ public class LeaderOnlyStateMachine extends BaseStateMachine {
             meta.store(out, "LeaderOnlyStateMachine-snapshot");
         }
 
-        TermIndex ti = TermIndex.valueOf(currentTerm.get(), index);
+        TermIndex ti = TermIndex.valueOf(termAtSnapshot, index);
         setLastAppliedTermIndex(ti);
-        super.notifyTermIndexUpdated(currentTerm.get(), index);
+        super.notifyTermIndexUpdated(termAtSnapshot, index);
         pruneOldSnapshots();
 
-        logger.info("takeSnapshot: created {} for term={} index={}", target, currentTerm.get(), index);
+        logger.info("takeSnapshot: created {} for term={} index={}", target, termAtSnapshot, index);
         return index;
     }
 
@@ -218,9 +227,17 @@ public class LeaderOnlyStateMachine extends BaseStateMachine {
     }
 
     private long parseIndexFromDir(Path dir) {
+        // Format is "snapshot-{index:020d}-{term:020d}" (see snapshotDirFor).
+        // The first '-' sits at exactly "snapshot-".length(), i.e. position 9.
+        // We want the substring AFTER "snapshot-" up to that first '-'.
+        // indexOf('-') returns 9 here, and we want substring(9, 9) = "".
+        // An empty parse fails the catch and we return -1 (treated as
+        // "not a snapshot dir"). For an actual name with an index portion
+        // the substring is non-empty.
         String name = dir.getFileName().toString();
-        int dash = name.indexOf('-');
-        if (dash <= "snapshot-".length()) return -1;
+        if (!name.startsWith("snapshot-")) return -1;
+        int dash = name.indexOf('-', "snapshot-".length());
+        if (dash < 0) return -1;
         try {
             return Long.parseLong(name.substring("snapshot-".length(), dash));
         } catch (Exception e) {

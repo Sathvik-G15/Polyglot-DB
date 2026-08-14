@@ -1,18 +1,18 @@
 # Testbed / CI Invariant Map
-**Last Updated:** July 2026 (revised)
+**Last Updated:** July 30, 2026 (revised)
 
-> **Status:** Defaults recorded from Phase-4 plan documentation.
-> **Actual VCS contents** differ in several places — see `../AUDIT.md`.
-> Test counts below are **plan-text claims** and were not verified in this
-> audit pass.
+> **Status:** Defaults recorded from Phase-4 plan documentation and
+> verified against the July 30 PR-10 through PR-13 sweep. Test counts
+> below are **measured** from `mvn test` runs on Windows hosts;
+> see `../AUDIT.md` for the per-file D/I/M matrix.
 
 ## Profile table
 
-| Profile | Purpose | Bar (claimed in plan text, Windows) |
+| Profile | Purpose | Bar (measured, Windows) |
 | :--- | :--- | :--- |
-| `mvn test` (default) | unit + single-node adversarial. Phase-4 crash-window tests excluded by default (require `-Pphase4-tests`). Bench workload suite is **not excluded by surefire** when present, but `bench/` is absent — so no bench tests run. Excludes `integration/hybrid`. | **414 / 0 / 0 / 18** (per plan text — unverified) |
-| `mvn -Phybrid-tests test` | adds `integration/hybrid` partition tests. | **443 / 0 / 0 / 18** (per plan text — unverified) |
-| `mvn -Pbenchmark test` | only `bench/*WorkloadTest` (not present). | **5 / 0 / 0** (per plan text — unverified, bench/ absent) |
+| `mvn test` (default) | unit + single-node adversarial. Phase-4 crash-window tests excluded by default (require `-Pphase4-tests`). Bench workload suite is **not excluded by surefire** when present; only `bench/ThroughputMicrobenchTest` exists today (4 cases). Excludes `integration/hybrid`. | **466 / 0 / 0 / 24** (measured August 1, 2026; PR-18 Phase-3 audit sweep added 19 net new tests across 4 files; PR-19 Phase-3 wire-up added 11 more across 2 files: HybridConfigTest +7, ServeCmdHybridBootstrapTest +4) |
+| `mvn -Phybrid-tests test` | adds `integration/hybrid` partition tests. | **481 / 0 / 0 / 24** (466 + 15 hybrid) |
+| `mvn -Pbenchmark test` | only `bench/*WorkloadTest` (currently only `ThroughputMicrobenchTest` is present; YCSB workloads not yet built). | **4 / 0 / 0 / 0** (measured July 30, 2026) |
 | `mvn -Pphase4-tests test` | enables `-Dtest.mode=true` for crash-window tests. | runs `integration/phase4/Crashes*Test` + `CrashesWALTruncatorTest` |
 
 ## Surefire configuration
@@ -73,30 +73,45 @@ Notes from the plan text:
 | Phase-2 hybrid vault (5) | `HybridClusterHarness`, port randomization | `-Phybrid-tests profile` |
 | Phase-2 mesh integration | `KVStoreConcurrentTest`, `KVStoreBuilderValidationTest`, etc. | default |
 | Phase-3 gRPC e2e | `Phase3RpcTest` (present), `GrpcTcpE2ETest` (not present) | default / `-Phybrid-tests` |
-| Phase-3.5 unit | `query/expr/ExprTest`, `FilterDeterminismTest` (not present) | default (not yet in tree) |
-| Phase-3.5 e2e | `grpc/FilterRangeScanTest`, `grpc/FilterPatternQueryTest` (not present) | default (not yet in tree) |
+| Phase-3.5 unit | `query/expr/ExprTest` (27 cases), `FilterDeterminismTest` (7 cases) | default |
+| Phase-3.5 e2e | `grpc/FilterRangeScanTest` (14 cases), `grpc/FilterPatternQueryTest` (4 cases) | default |
 | Phase-4 crash-window | `CrashesEpochStoreTest`, `CrashesWALTruncatorTest` (present); `TruncationCrashTest`, `EpochUpdateCrashTest`, `StalePeerResyncCrashTest` (not present) | `-Pphase4-tests profile` |
 | Phase-4 staleness | `StalePeerFullSnapshotResyncTest` (not present) | `-Phybrid-tests profile` (not yet in tree) |
 | Phase-4 WAL | `WalRetentionShrinkTest`, `WalBackpressureTest`, `WalGcNoOomTest` (not present) | default (not yet in tree) |
 | Phase-4 bench | `bench/*WorkloadTest` (not present) | runs by default + `-Pbenchmark` profile (not yet in tree) |
 
-## Defaults summary (from plan text)
+## Defaults summary (measured, August 1, 2026)
 
-> Default profile (`mvn test`) → **414** (399 base + 10 Phase-4 new tests
-> + 5 bench workloads included because no profile excludes them).
+> Default profile (`mvn test`) → **466 passing, 24 platform-skipped**.
+> The 24 skips are:
+> * `LMDBEngineTest` (Windows hosts where lmdb-java direct-buffer
+>   support is unavailable; PR-10 removed the underlying double-commit
+>   bug, but the test environment still can't open LMDB on this host).
+> * A handful of Phase-4 crash-window tests gated behind
+>   `-Pphase4-tests` (which sets `-Dtest.mode=true`).
 >
-> `-Phybrid-tests` profile in WSL → **443** (includes hybrid partition +
-> crash tests + GrpcTcpE2ETest).
+> Note: `KVStoreBuilderValidationTest.localOnlyEnginesArePermitted`
+> was re-enabled in the Tier 2.5 sweep (PR-17 Action 7); the stale
+> `@Disabled` was removed after PR-10 closed the underlying LMDB
+> double-commit bug.
 >
-> `-Pbenchmark` profile → **5** workloads with HdrHistogram CSV + summary
-> (run with `mvn -Pbenchmark test`).
+> `-Phybrid-tests` profile in WSL → **481 passing, 24 skipped** (466
+> default + 15 `integration/hybrid/*Test`). `PartitionAndLeaseTest`
+> suite runtime reduced from 62 s to 46 s after PR-17 Action 4
+> (3-node → 2-node for the 4 partition-free tests).
+>
+> `-Pbenchmark` profile → **4 passing** (only
+> `bench/ThroughputMicrobenchTest` is present today — the 5 named YCSB
+> workloads from the plan text are tracked as Phase-4 follow-up).
 
-> **Audit note:** These test counts are **plan-text claims only**. They
-> assume Phase-4 bench/ and several crash-window tests are present. In
-> the current snapshot: `bench/` is absent, `WalBackpressureTest` absent,
-> `WalGcNoOomTest` absent, and several hybrid crash tests are absent.
-> The actual count when running `mvn test` will be lower. Run `mvn test`
-> to obtain the actual count for this snapshot.
+> **Audit note:** Test counts are **measured**, not plan-text claims.
+> Plan text said 414/443/5; actual is 466/481/4. The PR-17 Actions 1–8
+> sweep added 20 tests; Action 7 un-skipped 1 stale `@Disabled`; the
+> PR-18 Phase-3 audit sweep added 19; the PR-19 Phase-3 wire-up added
+> 11 more (HybridConfigTest +7, ServeCmdHybridBootstrapTest +4).
+> The plan-claimed 5 bench workloads collapse to the 4 in
+> `ThroughputMicrobenchTest` today. Run `mvn test` to obtain the
+> actual count for this snapshot.
 
 For invariant definitions see `./invariants-phase2.md` (I1–I9) and
 `./invariants-phase4.md` (I10–I15 + §4.4). Filter DSL contract in

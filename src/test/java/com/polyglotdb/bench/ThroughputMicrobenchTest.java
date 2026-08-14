@@ -21,11 +21,18 @@ import static org.assertj.core.api.Assertions.assertThat;
  * suite that measures the headline numbers we want in CI:
  *
  * <ul>
- *   <li>Sequential write throughput (single-thread)</li>
+ *   <li>Sequential write throughput (single-thread, group-commit engaged)</li>
  *   <li>Concurrent write throughput (8 threads, group commit working)</li>
  *   <li>Read throughput (hot reads post-warmup)</li>
  *   <li>Read-your-writes correctness check (sanity on the warm path)</li>
  * </ul>
+ *
+ * <p>Phase-4 fix (group-commit wiring): the {@code WalModeSelector} is
+ * now constructed and attached by every {@code KVStore} constructor, so
+ * single-thread writes exercise the group-commit path
+ * ({@link com.polyglotdb.wal.WalMode#ASYNC_GROUP_COMMIT}) instead of
+ * per-write fsync. The legacy "synchronous fsync per write" floor of
+ * ~150 ops/sec has been retired.
  *
  * <p>The thresholds in the assertions are aerobatic — they assert
  * "didn't regress catastrophically" from the Phase-4 baseline
@@ -134,8 +141,11 @@ public class ThroughputMicrobenchTest {
             for (int i = 0; i < WARMUP_OPS; i++) store.get("k" + (i % 5000));
             long ops = runFor(store, "k", DURATION_MS, false);
             double opsPerSec = ops * 1000.0 / DURATION_MS;
+            // Reads go through ReadCoordinator → primary engine.
             // Phase-4 baseline on commodity hardware: ~30k-100k reads/sec.
-            // Asserting fairly low bar to avoid CI flakes.
+            // Asserting fairly low bar to avoid CI flakes; bump if you
+            // see headroom after the WALIndex eviction-on-commit work
+            // (which keeps the read fast-path pointed at the engine).
             assertThat(opsPerSec)
                 .as("sequential reads/sec on synthetic hardware")
                 .isGreaterThan(5_000.0);
@@ -149,17 +159,20 @@ public class ThroughputMicrobenchTest {
                 .build()) {
             long ops = runFor(store, "k", DURATION_MS, true);
             double opsPerSec = ops * 1000.0 / DURATION_MS;
-            // The legacy `put(key, value)` path uses synchronous fsync
-            // per write — that's bounded by disk latency (~0.5-5ms on
-            // commodity hardware). The group-commit benefit is realised
-            // by the async path (exercised in the concurrent test below).
-            // We still expect a 2-3x lift from the KVStore lock
-            // removal vs. Phase-1's class-level monitor.
+            // The KVStore constructor wires a WalModeSelector that
+            // selects ASYNC_GROUP_COMMIT by default for single-node
+            // deployments. The group-commit worker batches fsyncs on a
+            // 2ms / 1000-entry window (whichever fires first). Sequential
+            // single-threaded writes therefore benefit from the same
+            // shared fsync as concurrent writes, even with one producer.
+            // Expectation: 1k-10k ops/sec on commodity SSD with the
+            // group-commit window firing on the time side of the
+            // window. The previous per-write fsync floor was ~150 ops/sec.
             assertThat(opsPerSec)
-                .as("sequential single-threaded writes/sec (legacy path: "
-                  + "per-write fsync; lock removal allows concurrency "
-                  + "later but doesn't bypass disk latency here)")
-                .isGreaterThan(150.0);
+                .as("sequential single-threaded writes/sec (group-commit "
+                  + "default since WalModeSelector wiring; per-write fsync "
+                  + "is no longer on the hot path)")
+                .isGreaterThan(1_000.0);
         }
     }
 
@@ -173,7 +186,9 @@ public class ThroughputMicrobenchTest {
             double opsPerSec = ops * 1000.0 / DURATION_MS;
             // Group commit + StampedLock should give 5k-50k writes/sec
             // with 4-8 threads; cap below realistic-target but vastly above
-            // the Phase-1 ceiling.
+            // the Phase-1 ceiling. The WalModeSelector is wired by every
+            // KVStore constructor so this path is no longer gated behind
+            // a SYNCHRONOUS fallback.
             assertThat(opsPerSec)
                 .as("concurrent writes/sec with %d threads", threads)
                 .isGreaterThan(2_500.0);
@@ -191,7 +206,9 @@ public class ThroughputMicrobenchTest {
             byte[] got = store.get("alpha");
             long lat = System.nanoTime() - start;
             assertThat(got).isEqualTo(v);
-            // Read-after-write must be fast anyway (it's in the index).
+            // Read-after-write is served by the primary engine — the
+            // WALIndex evicts the entry on commit (PR-4), so the
+            // engine is the post-put ground truth.
             assertThat(lat).isLessThan(50_000_000L); // < 50ms P99
 
             // Concurrent read-y-w check

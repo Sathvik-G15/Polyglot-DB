@@ -108,11 +108,74 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
     private final ThreadLocal<byte[]> keyBytesBuffer = ThreadLocal.withInitial(() -> new byte[256]);
 
     /**
-     * Thread-local ByteBuffer for reads to avoid per-operation allocations.
+     * Thread-local buffer for keys. lmdb-java requires direct ByteBuffers
+     * for both reads and writes — a heap buffer triggers
+     * {@code BufferMustBeDirectException} at the native boundary. We
+     * allocate one direct buffer per thread, resize as needed by data
+     * length, and copy keys in for each call.
+     */
+    private final ThreadLocal<ByteBuffer> keyDirectBuffer = ThreadLocal
+        .withInitial(() -> ByteBuffer.allocateDirect(1024));
+
+    /**
+     * Wrap {@code keyBytes} into a direct ByteBuffer sized to the key.
+     * Reuses the thread-local scratch buffer when it fits; otherwise
+     * allocates a fresh one. The returned buffer is positioned for
+     * absolute {@link ByteBuffer#get(int)} reads, so callers can chain
+     * {@code .position(0).limit(len)} as expected by lmdb-java.
+     */
+    private ByteBuffer toDirectKey(byte[] keyBytes) {
+        int len = keyBytes.length;
+        ByteBuffer buf = keyDirectBuffer.get();
+        if (buf.capacity() < len) {
+            int newSize = Math.max(1024, Integer.highestOneBit(len) << 1);
+            buf = ByteBuffer.allocateDirect(newSize);
+            keyDirectBuffer.set(buf);
+        }
+        buf.position(0);
+        buf.limit(len);
+        for (int i = 0; i < len; i++) {
+            buf.put(i, keyBytes[i]);
+        }
+        buf.position(0);
+        buf.limit(len);
+        return buf;
+    }
+
+    /**
+     * Return a direct ByteBuffer holding {@code value}. If the bytes fit the
+     * thread-local scratch we re-use it; otherwise a one-shot direct
+     * allocation is used. We never wrap heap buffers — lmdb-java rejects
+     * them at the native boundary.
+     */
+    private ByteBuffer toDirectOrCopy(byte[] value) {
+        int len = value.length;
+        if (len == 0) {
+            // lmdb-java rejects empty buffers; pre-allocate a 1-byte
+            // scratch we know is direct.
+            return ByteBuffer.allocateDirect(1).position(0).limit(0);
+        }
+        ByteBuffer buf = keyDirectBuffer.get();
+        if (buf.capacity() < len) {
+            int newSize = Math.max(1024, Integer.highestOneBit(len) << 1);
+            buf = ByteBuffer.allocateDirect(newSize);
+            keyDirectBuffer.set(buf);
+        }
+        buf.position(0);
+        for (int i = 0; i < len; i++) {
+            buf.put(i, value[i]);
+        }
+        buf.position(0);
+        buf.limit(len);
+        return buf;
+    }
+
+    /**
+     * Thread-local buffer for reads to avoid repeated allocations.
      * Initial capacity of 1KB - larger values use heap allocation automatically.
      */
     private final ThreadLocal<ByteBuffer> readBuffer = ThreadLocal.withInitial(() ->
-            ByteBuffer.allocate(1024));
+            ByteBuffer.allocateDirect(1024));
 
     /**
      * LMDB environment - the main handle for the database.
@@ -317,25 +380,15 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
         // This is safe because we only use it within this synchronized transaction.
         byte[] keyBytes = key.getBytes(UTF_8);
 
-        // Use heap ByteBuffer via wrap() instead of allocateDirect().
-        // allocateDirect() allocates native memory that accumulates under load
-        // and can cause OutOfMemoryError: Direct buffer memory exhaustion.
-        // ByteBuffer.wrap() creates a heap-based view that LMDB copies internally,
-        // which is slightly slower but prevents native memory leaks.
-        //
-        // For the secondary engine (async, eventual consistency), this is the
-        // right trade-off: we optimize for safety, not maximum latency.
-        ByteBuffer keyBuf = ByteBuffer.wrap(keyBytes);
-        ByteBuffer valBuf = ByteBuffer.wrap(value);
-
+        // PRE-PR-9 FIX: lmdb-java's native proxy rejects heap ByteBuffers
+        // (throws BufferMustBeDirectException). We thread-direct both the
+        // key and value buffers; the per-thread scratch reuses allocations
+        // so the cost is amortised across many writes. For values larger
+        // than the scratch we fall through to a one-shot direct buffer.
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
-            // Put the key-value pair. This modifies the transaction's copy
-            // of the B-Tree. The old value is preserved until commit (COW).
+            ByteBuffer keyBuf = toDirectKey(key.getBytes(UTF_8));
+            ByteBuffer valBuf = toDirectOrCopy(value);
             db.put(txn, keyBuf, valBuf);
-
-            // Commit the transaction. This makes the changes visible to
-            // new read transactions. The modified pages are eventually
-            // flushed to disk by the OS (depends on MDB_NOSYNC flag).
             txn.commit();
 
             // Record metrics after successful commit
@@ -500,10 +553,8 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
         // Encode key to bytes
         byte[] keyBytes = key.getBytes(UTF_8);
 
-        // Use heap ByteBuffer via wrap() - safe, no native memory allocation.
-        // For reads, the heap buffer is fine since LMDB just reads from the
-        // memory-mapped file (which is native memory anyway).
-        ByteBuffer keyBuf = ByteBuffer.wrap(keyBytes);
+        // PRE-PR-9 FIX: lmdb-java requires direct buffers; see {@link #toDirectKey}.
+        ByteBuffer keyBuf = toDirectKey(keyBytes);
 
         try (Txn<ByteBuffer> txn = env.txnRead()) {
             // Look up the key. Returns a direct buffer pointing to LMDB's
@@ -564,8 +615,8 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
         // Encode key to bytes
         byte[] keyBytes = key.getBytes(UTF_8);
 
-        // Use heap ByteBuffer via wrap() - safe, no native memory allocation
-        ByteBuffer keyBuf = ByteBuffer.wrap(keyBytes);
+        // PRE-PR-9 FIX: lmdb-java requires direct buffers.
+        ByteBuffer keyBuf = toDirectKey(keyBytes);
 
         try (Txn<ByteBuffer> txn = env.txnWrite()) {
             // Delete returns true if the key existed and was deleted,
@@ -574,12 +625,12 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
             boolean deleted = db.delete(txn, keyBuf);
             txn.commit();
 
-            if (deleted) {
-                // Only count as a delete if something was actually removed.
-                // delete() on non-existent key is a no-op.
-                totalDeleteTimeNanos.addAndGet(System.nanoTime() - startTime);
-                deleteCount.increment();
-            }
+        if (deleted) {
+            // Only count as a delete if something was actually removed.
+            // delete() on non-existent key is a no-op.
+            totalDeleteTimeNanos.addAndGet(System.nanoTime() - startTime);
+            deleteCount.increment();
+        }
         } catch (LmdbException e) {
             throw new StorageException("Delete failed for key: " + key, e);
         }
@@ -604,11 +655,11 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
             int deletes = 0;
 
             for (com.polyglotdb.wal.WALEntry entry : batch) {
-                byte[] keyBytes = entry.key().getBytes(UTF_8);
-                ByteBuffer keyBuf = ByteBuffer.wrap(keyBytes);
+                // PRE-PR-9 FIX: lmdb-java needs direct buffers.
+                ByteBuffer keyBuf = toDirectKey(entry.key().getBytes(UTF_8));
 
                 if (entry.isPut()) {
-                    ByteBuffer valBuf = ByteBuffer.wrap(entry.value());
+                    ByteBuffer valBuf = toDirectOrCopy(entry.value());
                     db.put(txn, keyBuf, valBuf);
                     puts++;
                 } else if (entry.isDelete()) {
@@ -821,9 +872,62 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
 
         try {
             seqMeta.persist(appliedSeq.get());
-        } catch (StorageException e) {
-            logger.warn("Failed to persist appliedSeq={} — engine state is valid, recovery will reconcile",
-                    appliedSeq.get(), e);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
+        }
+    }
+
+    @Override
+    public void commitAndBumpSeq(long seq) throws StorageException {
+        checkNotClosed();
+        rejectIfCapacityExhausted();
+
+        if (seq <= appliedSeq.get()) {
+            return;
+        }
+        flush();
+        appliedSeq.set(seq);
+        try {
+            seqMeta.persist(appliedSeq.get());
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
+        }
+    }
+
+    /**
+     * Async-commit sidecar persistence: write the current
+     * {@link #appliedSeq()} to disk without forcing an env sync.
+     * Drives the {@link EngineSidecarCommitter} background loop.
+     */
+    @Override
+    public void persistAppliedSeq() throws StorageException {
+        checkNotClosed();
+        long current = appliedSeq.get();
+        if (current == 0L) {
+            return;
+        }
+        try {
+            seqMeta.persist(current);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(current);
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + current + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", current);
         }
     }
 

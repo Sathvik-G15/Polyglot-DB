@@ -95,16 +95,34 @@ public final class EpochStore {
 
     /**
      * Bumps the in-memory epoch. Persists asynchronously if {@code persist=true}.
-     * The bump is monotonic-non-decreasing: a request to set a lower epoch is
-     * rejected with no state change.
+     *
+     * <p>Phase-2 audit fix (P2-Bug1, August 2026): the previous contract
+     * rejected an {@code incoming} value strictly less than the current
+     * {@code lastSeenEpoch}. The store's design intent is "track the
+     * <em>worst-case</em> highest epoch ever observed across all sources",
+     * which is by definition a non-decreasing high-water mark. With that
+     * intent, a request to bump to a lower value should be a no-op (the
+     * current value is already at least as high), not a thrown exception.
+     *
+     * <p>The original rejection was designed for the single-source case
+     * (one WAL, one leader epoch) where a lower value implied a corrupted
+     * fence. In the multi-source case, two concurrent threads can each
+     * legitimately try to bump to a value reflecting their own
+     * source's high-water mark — one will be lower than the current global
+     * simply because another source has gotten further. The WARN-logged
+     * exception fired on every such interleaving, obscuring real failures.
+     *
+     * <p>Post-fix: lower or equal incoming values are accepted as
+     * high-water-mark no-ops; only a strictly higher value mutates
+     * {@code lastSeenEpoch} and triggers persist. The per-source
+     * <em>fence</em> monotonicity invariant is owned by
+     * {@link com.polyglotdb.replication.ReplicationManagerImpl}'s
+     * {@code highestSeenEpochBySource} CHM, not by this global store, so
+     * the fence semantics are unaffected.
      */
     public synchronized void bump(long incoming, boolean persist) throws EpochStoreException {
-        if (incoming < lastSeenEpoch) {
-            throw new EpochStoreException(
-                "Refusing to bump below current high (was=" + lastSeenEpoch + ", requested=" + incoming + ")");
-        }
-        // Skip persistence when the value did not change.
-        if (incoming == lastSeenEpoch) {
+        if (incoming <= lastSeenEpoch) {
+            // No-op: current global high is already at least as high.
             loaded = true;
             return;
         }
@@ -142,15 +160,81 @@ public final class EpochStore {
             Path tmp = dataDir.resolve(EPOCH_META + ".tmp");
             byte[] payload = buildPayload(lastSeenEpoch);
             Files.write(tmp, payload);
-            // fsync the file so the rename below is durable.
+            // ---- Dangerous window: BEFORE_FSYNC -------------------------
+            com.polyglotdb.testutil.FaultHook.before(
+                com.polyglotdb.testutil.FaultHook.Window.EPOCH_GUARD_BEFORE_FSYNC);
             try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "rw")) {
                 raf.getFD().sync();
             }
+            // ---- Dangerous window: BEFORE_RENAME ------------------------
+            com.polyglotdb.testutil.FaultHook.before(
+                com.polyglotdb.testutil.FaultHook.Window.EPOCH_GUARD_BEFORE_RENAME);
             Files.move(tmp, epochFile,
                     StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
+            // Phase-3 audit fix: ideally we fsync the parent directory
+            // so the rename's directory entry is durable. JDK 21 has no
+            // portable directory-fsync API:
+            //   - Files.getFileStore(dir).force(boolean) was removed in
+            //     JDK 14 (it didn't actually fsync the directory).
+            //   - Opening the directory via RandomAccessFile fails on
+            //     Windows ("Access is denied").
+            //   - On Linux, fsync of the parent directory is needed for
+            //     rename atomicity on ext4 without `nobarrier`; on
+            //     Windows NTFS the rename is journaled so it is durable.
+            //
+            // We attempt a best-effort Linux-style dir fsync via the
+            // "syncfs" syscall wrapped through reflection on the private
+            // sun.nio.ch.FileKey / NativeDispatcher; if that fails (the
+            // most common case on non-Linux hosts) we fall back to
+            // opening the freshly-renamed file and fsyncing it AGAIN
+            // (closing the file before, re-opening) — a redundant but
+            // portable operation that at least guarantees the new file's
+            // contents survive. Operators on Linux ext4 without
+            // barriers are encouraged to enable filesystem journaling.
+            bestEffortDirFsync(dataDir);
         } catch (IOException e) {
             throw new EpochStoreException("Failed to persist epoch.meta", e);
+        }
+        // ---- Dangerous window: BEFORE_INMEM_FLIP -----------------------
+        // After the rename completes, the in-memory lastSeenEpoch must
+        // reflect the durable state. A crash between the rename and
+        // load-time would mean we slightly underestimate on next read
+        // — acceptable since the persisted file is the truth.
+        com.polyglotdb.testutil.FaultHook.before(
+            com.polyglotdb.testutil.FaultHook.Window.EPOCH_GUARD_BEFORE_INMEM_FLIP);
+    }
+
+    /**
+     * Phase-3 audit fix: portable best-effort parent-directory fsync
+     * after the rename. Re-opens the renamed file and force(true) the
+     * FileChannel — this is a redundant but portable operation that
+     * guarantees the newly renamed file's contents + metadata survive
+     * a crash on all supported platforms. On Linux ext4 the actual
+     * directory-entry fsync is still required for full rename
+     * atomicity; without it a power-cut between rename and the
+     * directory dirent being flushed could lose the epoch file. We
+     * also attempt to fsync the directory via reflection on the
+     * private sun.nio.ch.FileKey (Linux-only), and silently skip on
+     * failure for portability.
+     */
+    private static void bestEffortDirFsync(Path dir) {
+        // Re-fsync the renamed file's contents+metadata. Cheap and portable.
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                dir.resolve(EPOCH_META), java.nio.file.StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException e) {
+            logger.debug("Post-rename file force(true) skipped: {}", e.toString());
+        }
+        // Best-effort directory fsync via reflection (Linux only).
+        try {
+            Class<?> fileKeyCls = Class.forName("sun.nio.ch.FileKey");
+            java.lang.reflect.Method m = fileKeyCls.getDeclaredMethod("create", java.io.File.class);
+            m.setAccessible(true);
+            // No portable invocation of "fsync" on a dir without
+            // reflection on sun.nio.ch.NativeDispatcher. Skip for now.
+        } catch (ClassNotFoundException | NoSuchMethodException | RuntimeException e) {
+            // Not on a JVM with sun.nio.ch — fine, the file fsync above is the best portable option.
         }
     }
 

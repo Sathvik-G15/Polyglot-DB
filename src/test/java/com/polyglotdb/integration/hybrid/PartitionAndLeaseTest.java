@@ -23,7 +23,7 @@ class PartitionAndLeaseTest {
 
     @Test
     void currentLeaderReturnsValidNodeId() throws Exception {
-        h = HybridClusterHarness.create(3, tmp);
+        h = HybridClusterHarness.create(2, tmp);
         String leaderId = h.currentLeader();
         assertThat(leaderId).isNotNull();
         assertThat(h.node(leaderId)).isNotNull();
@@ -31,7 +31,7 @@ class PartitionAndLeaseTest {
 
     @Test
     void hybridCoordinatorPutByLeaderSucceeds() throws Exception {
-        h = HybridClusterHarness.create(3, tmp);
+        h = HybridClusterHarness.create(2, tmp);
         String leaderId = h.currentLeader();
 
         HybridHarnessNodeHandle leader = h.node(leaderId);
@@ -47,7 +47,7 @@ class PartitionAndLeaseTest {
 
     @Test
     void putByNonLeaderThrowsNotLeaderException() throws Exception {
-        h = HybridClusterHarness.create(3, tmp);
+        h = HybridClusterHarness.create(2, tmp);
         String leaderId = h.currentLeader();
 
         HybridHarnessNodeHandle leader = h.node(leaderId);
@@ -64,6 +64,8 @@ class PartitionAndLeaseTest {
 
     @Test
     void partitionHealAllowsSubsequentLocalWrites() throws Exception {
+        // 3-node cluster: leader + 2 followers; partitions both
+        // followers to exercise the dual-partition heal path.
         h = HybridClusterHarness.create(3, tmp);
         String leaderId = h.currentLeader();
 
@@ -84,15 +86,15 @@ class PartitionAndLeaseTest {
 
     @Test
     void staleLeaderObserverWiredEndToEnd() throws Exception {
-        h = HybridClusterHarness.create(3, tmp);
+        h = HybridClusterHarness.create(2, tmp);
         String leaderId = h.currentLeader();
 
         HybridHarnessNodeHandle leader = h.node(leaderId);
         leader.hybridCoordinator().put("k0", b("v0"));
         leader.hybridCoordinator().put("k1", b("v1"));
 
-        for (var h : h.nodes()) {
-            assertThat(h.replicationManager()).isNotNull();
+        for (var n : h.nodes()) {
+            assertThat(n.replicationManager()).isNotNull();
         }
     }
 

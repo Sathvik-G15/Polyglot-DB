@@ -4,13 +4,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.Properties;
 import java.util.UUID;
 
 /**
@@ -83,12 +82,38 @@ public class ClusterIdentity {
             return;
         }
 
+        Files.createDirectories(dataDir);
         Path tmp = dataDir.resolve(MARKER_FILE + ".tmp");
-        try (OutputStream out = Files.newOutputStream(tmp)) {
-            out.write(groupIdUuidStr.getBytes(StandardCharsets.UTF_8));
+        byte[] payload = groupIdUuidStr.getBytes(StandardCharsets.UTF_8);
+        try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "rw")) {
+            raf.write(payload);
+            raf.getFD().sync();
+        } catch (IOException ioe) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignored) { }
+            throw ioe;
         }
-        Files.move(tmp, marker, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        try {
+            Files.move(tmp, marker, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException ioe) {
+            try { Files.deleteIfExists(tmp); } catch (IOException ignored) { }
+            throw ioe;
+        }
+        fsyncDirQuietly(dataDir);
         logger.info("Persisted cluster identity marker at {} ({})", marker, groupIdUuidStr);
+    }
+
+    private static void fsyncDirQuietly(Path dir) {
+        // Re-fsync the renamed file's contents+metadata. Cheap and portable.
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                dir.resolve(MARKER_FILE), java.nio.file.StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException e) {
+            logger.debug("Post-rename file force(true) skipped for {}: {}", dir, e.toString());
+        }
+        // Best-effort directory fsync is platform-specific; on Linux
+        // ext4 a separate dir fsync is required for full rename
+        // atomicity. We rely on the file fsync above as the portable
+        // baseline; see ClusterIdentity Javadoc for the limitation.
     }
 
     /**

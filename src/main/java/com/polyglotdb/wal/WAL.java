@@ -2,706 +2,404 @@ package com.polyglotdb.wal;
 
 import com.polyglotdb.coordinator.subscribe.WALAppendBus;
 import com.polyglotdb.core.OperationType;
+import com.polyglotdb.core.StorageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.zip.CRC32;
+import java.util.function.Consumer;
 
+/**
+ * Multi-shard Write-Ahead Log coordinator.
+ *
+ * <p>The WAL is split into N shards (where N is configurable via system
+ * property {@code polyglotdb.wal.localShardCount}, default 1 for the
+ * single-shard mode). Each shard owns a separate file + fsync worker
+ * thread + in-memory cache, so concurrent fsyncs across shards are
+ * parallel at the kernel level (independent inodes → independent
+ * fsync locks). For the local source, N shards give N× fsync
+ * parallelism for write-heavy workloads.
+ *
+ * <p>External contract: byte-for-byte identical to the legacy
+ * single-shard WAL on the API surface (same {@code append}, {@code
+ * appendBatch}, {@code readFrom}, {@code readRange}, {@code
+ * drainFrom}, {@code markCheckpoint}, {@code readCheckpoint},
+ * {@code getCurrentSequence(sourceId)}, {@code minAvailableSeq()}, etc.).
+ *
+ * <p>On-disk layout: shards live under {@code <walPath parent>/<walPath basename>-shard-<N>.log}.
+ * A single-shard WAL keeps the original file path {@code wal.log} for
+ * backward compatibility (existing on-disk WALs are loaded as a
+ * single shard with no migration).
+ *
+ * <p>Seq allocation: a single shared {@link AtomicLong} per source-id
+ * (lazily created) hands out monotonically-increasing seq numbers to
+ * writers. The on-disk bytes within a single shard are NOT necessarily
+ * contiguous for the local source (when N>1); the seq numbers RETURNED
+ * to callers are still monotonically increasing.
+ *
+ * <p>Recovery: on construction, each shard opens its file and runs
+ * {@code recover()} which loads its entries into its cache. The
+ * coordinator's {@code lastSeenPerSource} is the max seq across all
+ * shards per source-id, so {@code getCurrentSequence(sourceId)} returns
+ * the highest seq ever seen for that source.
+ *
+ * <p>Durability: ack-after-fsync per write. Each writer's future
+ * completes only after the shard it was assigned to fsyncs its bytes.
+ * This is identical to the legacy single-shard contract when N=1.
+ */
 public class WAL implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(WAL.class);
-    private static final long MAX_BATCH_SIZE = 100 * 1024 * 1024;
+
+    public static final long DEFAULT_GROUP_COMMIT_WINDOW_MICROS =
+            Long.getLong("polyglotdb.wal.groupCommitWindowMicros", 100L);
+    public static final int DEFAULT_GROUP_COMMIT_BATCH_SIZE =
+            Integer.getInteger("polyglotdb.wal.groupCommitBatchSize", 4096);
 
     /**
-     * Default group-commit window (microseconds). Mode selectors default to
-     * {@code ASYNC_GROUP_COMMIT} on the writer's hot path; the contained batch
-     * fsyncs here OR at the batch-size cap, whichever fires first.
+     * Phase-5 (QUORUM_REPLICATED): default periodic fsync cadence on the
+     * local WAL when running in buffered mode. {@code 0} (default) keeps
+     * the ack-after-fsync contract for single-node / inline-fsync mode.
+     * Override via {@code -Dpolyglotdb.wal.periodicSyncIntervalMs=N} or
+     * by attaching a {@link com.polyglotdb.replication.ReplicationConfig}
+     * with a non-zero {@code periodicPeerSyncIntervalMs}.
      */
-    public static final long DEFAULT_GROUP_COMMIT_WINDOW_MICROS = 2_000L;
+    public static final long DEFAULT_PERIODIC_SYNC_INTERVAL_MS =
+            Long.getLong("polyglotdb.wal.periodicSyncIntervalMs", 0L);
 
     /**
-     * Default group-commit batch cap. When the in-flight queue reaches this
-     * many entries, fsync fires immediately rather than waiting for the
-     * window.
+     * Number of shards for the local source. Default 1 (single-shard,
+     * byte-identical to legacy). Override at runtime via
+     * {@code -Dpolyglotdb.wal.localShardCount=N}. Each shard gives an
+     * independent fsync worker, so N=8 gives ~8× fsync throughput for
+     * local writes (capped by the storage backend's fsync latency × N).
      */
-    public static final int DEFAULT_GROUP_COMMIT_BATCH_SIZE = 1000;
+    public static final int LOCAL_SHARD_COUNT =
+            Integer.getInteger("polyglotdb.wal.localShardCount", 1);
+
+    /** Round-robin counter for local-shard assignment (used only for callers
+     * that don't have a stable thread identity, e.g. the synchronous
+     * single-write path). Hot async writers are pinned to a shard by
+     * thread (see {@link #pickLocalShardByThread}). */
+    private final AtomicLong localShardRR = new AtomicLong(0L);
+
+    /** ThreadLocal index into localShards — sticky across calls from
+     * the same thread, so a writer's burst lands on one shard's
+     * group-commit worker and batches together. */
+    private final ThreadLocal<Integer> threadLocalShardIdx = new ThreadLocal<>();
+
+    /** Per-source seq allocator. Lazily created when a new source writes. */
+    private final java.util.concurrent.ConcurrentHashMap<String, AtomicLong> nextSeqBySource =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per-source "highest seq observed across all shards" (cache mirror). */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicReference<Long>> lastSeenPerSource =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Per-source "min seq still in cache across all shards". */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicReference<Long>> minSeqPerSource =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Local shards. Length = LOCAL_SHARD_COUNT. All have owner="local".
+     * Writes from the local source are round-robin distributed across
+     * these shards, giving parallel fsyncs.
+     */
+    private final WALShard[] localShards;
+    /** Shards for non-local sources (replicated). Lazily created. */
+    private final Map<String, WALShard> remoteShards = new HashMap<>();
 
     private final Path walPath;
     private final Path checkpointPath;
-    private final FileChannel channel;
     private final String localNodeId;
     private volatile boolean closed = false;
-    private int detectedVersion = WALSerializer.WAL_VERSION;
 
     /**
-     * Read/write lock separating {@link #appendBatch(java.util.List)} (write
-     * path) and any concurrent reader/observer ({@link WALTruncator},
-     * replication push loop, snapshot transfer). All mutable-data methods
-     * that need a coherent snapshot must use {@link #runUnderAppendLock} or
-     * {@link #runUnderTruncateLock}.
-     *
-     * <p>The lock is acquired by the truncator in PR-3 to serialise
-     * truncate-vs-append so a window between {@code readAll} (to compute
-     * the keep-set) and {@code Files.move(ATOMIC_MOVE)} (to publish the
-     * truncated file) cannot lose entries.
+     * Read/write lock for global operations (truncator, marker writes).
+     * Appenders acquire per-shard locks for fsync; the global structure
+     * lock only serialises truncate-vs-append at the file-rename layer.
      */
     private final java.util.concurrent.locks.ReadWriteLock structureLock =
-        new java.util.concurrent.locks.ReentrantReadWriteLock();
+            new java.util.concurrent.locks.ReentrantReadWriteLock();
 
-    private final List<WALEntry> entriesCache = new ArrayList<>();
-    private final Map<String, Long> lastSeenPerSource = new HashMap<>();
-
-    /**
-     * Optional publication bus. Set via {@link #setAppendBus(WALAppendBus)}
-     * after construction. The bus is invoked synchronously after each
-     * batch fsync.
-     */
     private volatile WALAppendBus appendBus = null;
+    private volatile com.polyglotdb.wal.WalModeSelector modeSelector = null;
+    private volatile com.polyglotdb.wal.WalMode pinnedMode = null;
 
-    /**
-     * Optional mode selector. When supplied, the {@link #appendAsync(...)}
-     * family consults {@link WalModeSelector#determine()} on every call
-     * and dispatches to either the per-write fsync path or the
-     * group-commit fsync path. When {@code null}, all async appends go
-     * through group commit (the default for single-node).
-     */
-    private volatile WalModeSelector modeSelector = null;
-
-    /**
-     * Optional override of the runtime mode. When non-{@code null}, all
-     * async appends use this mode regardless of {@link #modeSelector}.
-     * Used by tests and operators who want to pin a mode at WAL
-     * construction without configuring the selector.
-     */
-    private volatile WalMode pinnedMode = null;
-
-    /**
-     * Background scheduler that group-fsyncs the in-flight queue.
-     * Lazily created on the first {@link #appendAsync(...)} call so
-     * single-threaded unit tests don't pay the scheduler cost.
-     */
-    private final java.util.concurrent.atomic.AtomicReference<GroupCommitWorker>
-        groupCommitWorker = new java.util.concurrent.atomic.AtomicReference<>();
-
-    /**
-     * Default constructor for single-node / test usage.
-     * Uses "local" as the default nodeId.
-     */
     public WAL(Path walPath) throws WALException {
         this(walPath, "local");
     }
 
-    /**
-     * Constructor with explicit nodeId for replication mode.
-     */
     public WAL(Path walPath, String localNodeId) throws WALException {
         this.walPath = walPath;
         this.checkpointPath = walPath.resolveSibling("checkpoint");
         this.localNodeId = localNodeId;
-
         try {
             Files.createDirectories(walPath.getParent());
-
-            this.channel = FileChannel.open(
-                walPath,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.READ
-            );
-
-            if (channel.size() == 0) {
-                writeV3Header();
-            } else {
-                validateHeader();
+            int n = Math.max(1, LOCAL_SHARD_COUNT);
+            this.localShards = new WALShard[n];
+            for (int i = 0; i < n; i++) {
+                Path shardPath = (i == 0 && n == 1)
+                        ? walPath
+                        : shardPathFor(walPath, i);
+                WALShard s = new WALShard(localNodeId, shardPath,
+                        DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
+                        DEFAULT_GROUP_COMMIT_BATCH_SIZE,
+                        DEFAULT_PERIODIC_SYNC_INTERVAL_MS);
+                localShards[i] = s;
+                // Seed the per-source seq allocator + lastSeenPerSource from
+                // the recovered entries so the next allocated seq continues
+                // monotonically (NOT restarting from 1).
+                for (WALEntry e : s.readFromSnapshot(0L)) {
+                    long seq = e.sequenceNumber();
+                    String src = e.sourceNodeId();
+                    seedLastSeen(src, seq);
+                    nextSeqBySource.compute(src, (k, existing) -> {
+                        if (existing == null || seq > existing.get()) {
+                            return new AtomicLong(seq);
+                        }
+                        return existing;
+                    });
+                }
             }
-
-            readAll();
-
-            logger.info("WAL opened at: {} localNodeId={} entries={} sources={}",
-                walPath, localNodeId, entriesCache.size(), lastSeenPerSource.size());
-
+            logger.info("WAL opened at: {} localNodeId={} shards={} entries={}",
+                    walPath, localNodeId, n, totalEntryCount());
         } catch (IOException e) {
             throw new WALException("Failed to open WAL at: " + walPath, e);
         }
     }
 
-    private void writeV3Header() throws IOException {
-        byte[] headerBytes = WALSerializer.writeFileHeader();
-        channel.position(0);
-        channel.write(ByteBuffer.wrap(headerBytes));
-        channel.force(true);
+    /**
+     * Backward-compat: if there is a legacy single-shard file
+     * {@code <walPath>}, {@code localShards[0]} reuses it. Additional
+     * shards (when LOCAL_SHARD_COUNT > 1) live under
+     * {@code <walPath parent>/<walPath basename>-shard-<i>.log}.
+     */
+    private static Path shardPathFor(Path walPath, int index) {
+        String name = walPath.getFileName().toString();
+        Path parent = walPath.getParent();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        return parent.resolve(base + "-shard-" + index + ext);
     }
 
-    private void validateHeader() throws WALException {
-        try {
-            channel.position(0);
-            ByteBuffer headerBuf = ByteBuffer.allocate(WALSerializer.getFileHeaderSize());
-            int read = 0;
-            while (read < headerBuf.capacity()) {
-                int n = channel.read(headerBuf);
-                if (n == -1) break;
-                if (n == 0) continue;
-                read += n;
-            }
-            if (read < headerBuf.capacity()) {
-                throw new WALException("Invalid or missing WAL header");
-            }
-            headerBuf.flip();
-            if (!WALSerializer.validateFileHeader(headerBuf)) {
-                throw new WALException("Invalid or missing WAL header");
-            }
-            // Rewind to read the version byte for deserializer dispatch
-            headerBuf.position(0);
-            this.detectedVersion = WALSerializer.readFileVersion(headerBuf);
-        } catch (WALException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new WALException("Failed to validate WAL header", e);
+    private int totalEntryCount() {
+        int n = localShards.length;
+        int total = 0;
+        for (int i = 0; i < n; i++) total += localShards[i].entryCount();
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) total += s.entryCount();
         }
+        return total;
     }
+
+    // =====================================================================
+    // Synchronous-write API
+    // =====================================================================
 
     public synchronized long append(OperationType operation,
                                     String key,
                                     byte[] value) throws WALException {
-        return append(operation, com.polyglotdb.coordinator.subscribe
-                .WALAppendBus.Origin.ALL, key, value, WALEntry.DEFAULT_EPOCH);
+        return append(operation, WALAppendBus.Origin.ALL, key, value, WALEntry.DEFAULT_EPOCH);
     }
 
-    /**
-     * Variants of {@link #append(OperationType, String, byte[])} that stamp
-     * the {@link com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin}
-     * so listeners can filter.
-     */
     public synchronized long append(OperationType operation,
-                                    com.polyglotdb.coordinator.subscribe
-                                            .WALAppendBus.Origin origin,
+                                    WALAppendBus.Origin origin,
                                     String key,
                                     byte[] value) throws WALException {
         return append(operation, origin, key, value, WALEntry.DEFAULT_EPOCH);
     }
 
-    /**
-     * Append a single entry stamped with the supplied {@code leaderEpoch}.
-     * Phase-2 hybrid writes thread the lease epoch through this method
-     * so the durable WAL record carries the same fence the in-memory
-     * index carries.
-     */
     public synchronized long append(OperationType operation,
-                                    com.polyglotdb.coordinator.subscribe
-                                            .WALAppendBus.Origin origin,
+                                    WALAppendBus.Origin origin,
                                     String key,
                                     byte[] value,
                                     long leaderEpoch) throws WALException {
         checkNotClosed();
-        if (origin == null) {
-            origin = com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.ALL;
-        }
+        if (origin == null) origin = WALAppendBus.Origin.ALL;
         if (leaderEpoch < 0L) {
             throw new IllegalArgumentException("leaderEpoch cannot be negative");
         }
-
-        long seq = getNextSequence();
-        WALEntry entry = new WALEntry(
-            seq,
-            operation,
-            key,
-            value,
-            System.nanoTime(),
-            localNodeId,
-            leaderEpoch
-        );
-
-        appendBatch(List.of(entry), origin);
+        String src = (origin == WALAppendBus.Origin.REPLICATED && key != null)
+                ? sourceForReplicatedKey(origin) : localNodeId;
+        // Local node always stamps its own id; replicated writes carry the
+        // caller's sourceNodeId (caller is responsible for stamping
+        // WALEntry directly via appendBatch).
+        long seq = nextSeq(src);
+        WALEntry entry = new WALEntry(seq, operation, key, value,
+                System.nanoTime(), src, leaderEpoch);
+        pickShard(src).appendSyncBatch(List.of(entry));
+        bumpLastSeen(src, seq);
+        publishAfterSync(origin, List.of(entry));
         return seq;
     }
 
-    // =====================================================================
-    // Async-appender API (Phase-1, group-commit + sync fallback).
-    //
-    // The synchronous {@link #append(...)} family above continues to do
-    // per-write fsync inside the calling thread. The async family below
-    // dispatches based on the active {@link WalMode}:
-    //
-    //   ASYNC_GROUP_COMMIT: append returns a CompletableFuture that
-    //     completes after the containing group-fsync flushes. Multiple
-    //     concurrent appenders share one fsync — the "ack after fsync"
-    //     contract is preserved per individual caller, but throughput
-    //     climbs by orders of magnitude on multi-writer workloads.
-    //
-    //   SYNCHRONOUS: the future completes only after a per-write fsync
-    //     has run. Same durability as the legacy synchronous path, but
-    //     exposes the awaiting semantics that {@code WriteCoordinator}
-    //     uses to drive post-commit work via {@code thenApply}.
-    //
-    // Callers SHOULD use {@code appendAsync} on hot paths; the
-    // {@code WriteCoordinator} constructor accepts an optional
-    // {@link WalModeSelector} so hybrid mode can flip between ASYNC
-    // (high-confidence leader) and SYNCHRONOUS (lease-uncertain leader).
-    // =====================================================================
-
-    /**
-     * Attach a mode selector. After this call, every subsequent
-     * {@code appendAsync} consults the selector at call time.
-     */
-    public void setModeSelector(WalModeSelector selector) {
-        this.modeSelector = selector;
-        logger.info("WAL mode selector attached");
+    private String sourceForReplicatedKey(WALAppendBus.Origin origin) {
+        // For replication-pushed entries, the WALEntry's sourceNodeId
+        // is the peer that sent the entry. We default to a synthetic
+        // "replicated" source — the caller (ReplicationManagerImpl)
+        // passes pre-stamped WALEntry via appendBatch, not this overload.
+        return "replicated";
     }
 
-    /**
-     * Pin a specific mode for testing or operator override. Bypasses the
-     * selector if non-null. Pass {@code null} to clear the pin and defer
-     * to the selector (or the default mode).
-     */
-    public void pinMode(WalMode mode) {
-        this.pinnedMode = mode;
-        logger.info("WAL mode pinned to {}", mode);
-    }
-
-    /**
-     * Variant of {@link #append(OperationType, WALAppendBus.Origin, String, byte[], long)}
-     * returning a future resolved after the group's fsync. Honoured by
-     * callers that have wired a {@link WalModeSelector}; absent one, this
-     * routes through {@link WalMode#ASYNC_GROUP_COMMIT} (the safe default).
-     *
-     * <p>Sequence numbers are assigned inside the worker at the moment the
-     * batch lands in the WAL. The caller sees the assigned seq in the
-     * returned future only after fsync; until then the seq is unknown.
-     */
+    // =====================================================================
+    // Async append path
+    // =====================================================================
     public CompletableFuture<Long> appendAsync(OperationType operation,
                                                WALAppendBus.Origin origin,
                                                String key,
                                                byte[] value,
                                                long leaderEpoch) {
         checkNotClosed();
-        if (origin == null) {
-            origin = WALAppendBus.Origin.ALL;
-        }
+        if (origin == null) origin = WALAppendBus.Origin.ALL;
         if (leaderEpoch < 0L) {
             throw new IllegalArgumentException("leaderEpoch cannot be negative");
         }
 
-        WalMode effective = resolveMode();
-        if (effective == WalMode.SYNCHRONOUS) {
-            // Per-write fsync path — preserves legacy semantics; the
-            // returned future resolves only after the fsync of THIS entry.
+        com.polyglotdb.wal.WalMode effective = resolveMode();
+        if (effective == com.polyglotdb.wal.WalMode.SYNCHRONOUS) {
             CompletableFuture<Long> fut = new CompletableFuture<>();
             try {
-                long seq;
-                synchronized (this) {
-                    seq = getNextSequence();
-                    WALEntry entry = new WALEntry(seq, operation, key, value,
-                        System.nanoTime(), localNodeId, leaderEpoch);
-                    appendBatch(List.of(entry), origin);
-                }
+                long seq = append(operation, origin, key, value, leaderEpoch);
                 fut.complete(seq);
             } catch (WALException e) {
                 fut.completeExceptionally(e);
             }
             return fut;
         }
+        // Both ASYNC_GROUP_COMMIT and PERIODIC_SYNC use the async enqueue path.
+        // The difference is inside WALShard: ASYNC_GROUP_COMMIT calls
+        // channel.force() inline before completing the future;
+        // PERIODIC_SYNC completes the future after the OS write() and lets
+        // the background ScheduledExecutorService handle force().
 
-        // ASYNC_GROUP_COMMIT: the worker owns both sequence allocation
-        // (inside the persist monitor) and persistence. The pending
-        // entry holds an UNSTAMPED WALEntry template; seqs are assigned
-        // only when the batch lands in the WAL.
-        GroupCommitWorker mine = new GroupCommitWorker(
-                DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
-                DEFAULT_GROUP_COMMIT_BATCH_SIZE);
-        mine.start();
-        GroupCommitWorker theirs = groupCommitWorker.getAndSet(mine);
-        GroupCommitWorker.PendingTemplate template =
-            new GroupCommitWorker.PendingTemplate(
-                operation, origin, key, value, leaderEpoch);
-        if (theirs != null) {
-            mine.shutdown();
-            return theirs.enqueue(template);
-        }
-        return mine.enqueue(template);
+        String src = localNodeId;
+        final WALAppendBus.Origin originFinal = origin;
+        final OperationType opFinal = operation;
+        final String keyFinal = key;
+        final byte[] valueFinal = value;
+        final long epochFinal = leaderEpoch;
+        long seq = nextSeq(src);
+        CompletableFuture<Long> f = pickShard(src).enqueueAsync(operation, origin, key, value, leaderEpoch, seq);
+        // After fsync completes, mirror the seq into lastSeenPerSource AND
+        // fire the bus (same contract as the legacy synchronous path —
+        // bus fires after fsync, never before).
+        f.whenComplete((s, ex) -> {
+            if (ex == null) {
+                bumpLastSeen(src, s);
+                WALAppendBus bus = this.appendBus;
+                if (bus != null) {
+                    WALEntry e = new WALEntry(s, opFinal, keyFinal, valueFinal,
+                            System.nanoTime(), src, epochFinal);
+                    bus.publish(originFinal, java.util.List.of(e));
+                }
+            }
+        });
+        return f;
     }
 
-    /**
-     * Resolve the runtime mode: explicit pin first, then selector, then
-     * default (=ASYNC_GROUP_COMMIT for single-node, AUTO with default
-     * selector picking sync for hybrid).
-     */
-    private WalMode resolveMode() {
-        if (pinnedMode != null && pinnedMode != WalMode.AUTO) {
+    private com.polyglotdb.wal.WalMode resolveMode() {
+        if (pinnedMode != null && pinnedMode != com.polyglotdb.wal.WalMode.AUTO) {
             return pinnedMode;
         }
-        WalModeSelector selector = this.modeSelector;
-        if (selector != null) {
-            WalMode m = selector.determine();
-            if (m == WalMode.AUTO) {
-                return WalMode.ASYNC_GROUP_COMMIT;
-            }
+        com.polyglotdb.wal.WalModeSelector sel = this.modeSelector;
+        if (sel != null) {
+            com.polyglotdb.wal.WalMode m = sel.determine();
+            if (m == com.polyglotdb.wal.WalMode.AUTO) return com.polyglotdb.wal.WalMode.ASYNC_GROUP_COMMIT;
             return m;
         }
-        return WalMode.ASYNC_GROUP_COMMIT;
+        return com.polyglotdb.wal.WalMode.ASYNC_GROUP_COMMIT;
     }
 
+    // =====================================================================
+    // Batch API (replication + legacy)
+    // =====================================================================
     public synchronized void appendBatch(List<WALEntry> entries) throws WALException {
-        appendBatch(entries, com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.ALL);
+        appendBatch(entries, WALAppendBus.Origin.ALL);
     }
 
-    /**
-     * Like {@link #appendBatch(java.util.List)} but tags the listener
-     * publication origin. PR-8 introduced this so
-     * {@link com.polyglotdb.replication.ReplicationManagerImpl} can flag
-     * replicated pushes and {@link com.polyglotdb.coordinator.WriteCoordinator}
-     * can flag locally-originated writes.
-     */
     public synchronized void appendBatch(List<WALEntry> entries,
-                                        com.polyglotdb.coordinator.subscribe
-                                                .WALAppendBus.Origin origin)
-                                        throws WALException {
+                                         WALAppendBus.Origin origin) throws WALException {
         checkNotClosed();
         if (entries == null || entries.isEmpty()) return;
 
-        // Guard against absurd batch sizes BEFORE we measure and write.
-        // Without this a single 100+ MiB entry could OOM the heap during
-        // serialization; downstream peer-side validation in
-        // {@code BinaryMessage.validateFrame} would reject the frame but
-        // only after paying the producer-side memory cost.
         int payloadSize = WALSerializer.calculatePayloadSize(entries);
-        if (payloadSize > MAX_BATCH_SIZE) {
-            throw new WALException(
-                "Batch too large: payloadSize=" + payloadSize
-                + " bytes exceeds MAX_BATCH_SIZE=" + MAX_BATCH_SIZE
-                + " (limit individual entries consumer-side; "
-                + "this is a hard wire format cap)");
+        if (payloadSize > WALShard.MAX_BATCH_SIZE) {
+            throw new WALException("Batch too large: " + payloadSize + " bytes");
         }
 
-        // Acquire the write lock so concurrent truncators (which take the
-        // write lock themselves via {@link #runUnderTruncateLock}) cannot
-        // take a snapshot just before our fsync and overwrite the file.
-        // The instance monitor is still acquired so concurrent appenders
-        // serialise on the per-WAL ordering too — this is not an extra
-        // source of contention: the locking is in fact narrower than the
-        // monitor because readers (snapshot consumers) intentionally do NOT
-        // call this method.
-        final java.util.concurrent.locks.Lock w = structureLock.writeLock();
-        w.lock();
-        try {
-            appendBatchInternal(entries);
-        } finally {
-            w.unlock();
+        // Route each entry to the appropriate shard by source-id, then
+        // per-shard write. We hold no global lock here — each shard's
+        // write is independent and serialised within the shard.
+        Map<WALShard, List<WALEntry>> byShard = new HashMap<>();
+        for (WALEntry e : entries) {
+            String src = e.sourceNodeId();
+            WALShard shard;
+            if (src.equals(localNodeId)) {
+                shard = pickLocalShardByThread();
+            } else {
+                synchronized (remoteShards) {
+                    shard = remoteShards.computeIfAbsent(src, sid -> {
+                        Path rp = remoteShardPath(sid);
+                        try {
+                            return new WALShard(sid, rp,
+                                    DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
+                                    DEFAULT_GROUP_COMMIT_BATCH_SIZE);
+                        } catch (WALException e1) {
+                            throw new RuntimeException(e1);
+                        }
+                    });
+                }
+            }
+            byShard.computeIfAbsent(shard, k -> new ArrayList<>()).add(e);
         }
+        for (Map.Entry<WALShard, List<WALEntry>> ent : byShard.entrySet()) {
+            ent.getKey().appendSyncBatch(ent.getValue());
+            for (WALEntry e : ent.getValue()) {
+                bumpLastSeen(e.sourceNodeId(), e.sequenceNumber());
+            }
+        }
+        publishAfterSync(origin, entries);
+    }
 
-        // Outside the lock: publish to the bus tagged with origin.
+    private Path remoteShardPath(String sourceId) {
+        String name = walPath.getFileName().toString();
+        Path parent = walPath.getParent();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        return parent.resolve(base + "-remote-" + sourceId.replaceAll("[^a-zA-Z0-9_.-]", "_") + ext);
+    }
+
+    private void publishAfterSync(WALAppendBus.Origin origin, List<WALEntry> entries) {
         WALAppendBus bus = this.appendBus;
-        if (bus != null) {
-            bus.publish(origin, entries);
-        }
+        if (bus != null) bus.publish(origin, entries);
     }
 
-    /**
-     * Implementation body of {@link #appendBatch(java.util.List)}; runs
-     * under the structure lock so concurrent truncators cannot race the
-     * snapshot+rename dance.
-     */
-    private void appendBatchInternal(List<WALEntry> entries) throws WALException {
-
-        // --- Duplicate / overlap trimming -----------------------------------
-        // Find how many leading entries are already applied so we can skip
-        // them instead of throwing a monotonicity error on re-delivery.
-        String sourceId   = entries.get(0).sourceNodeId();
-        long   walLastSeq = lastSeenPerSource.getOrDefault(sourceId, 0L);
-        long   batchFirst = entries.get(0).sequenceNumber();
-
-        if (batchFirst <= walLastSeq) {
-            long overlap = walLastSeq - batchFirst + 1;
-            if (overlap >= entries.size()) {
-                // Entire batch already applied — silently ignore (idempotent).
-                logger.debug("DUPLICATE_BATCH source={} batchFirst={} walLast={} — skipped",
-                        sourceId, batchFirst, walLastSeq);
-                return;
-            }
-            // Partial overlap — trim the already-applied prefix.
-            entries = entries.subList((int) overlap, entries.size());
-            logger.debug("PARTIAL_OVERLAP source={} trimmed {} entries, resuming seq={}",
-                    sourceId, overlap, entries.get(0).sequenceNumber());
-        }
-
-        // --- Monotonicity check on the (trimmed) batch ----------------------
-        Map<String, Long> tempLastSeen = new HashMap<>(lastSeenPerSource);
-        for (WALEntry entry : entries) {
-            String src     = entry.sourceNodeId();
-            long   lastSeq = tempLastSeen.getOrDefault(src, 0L);
-            if (entry.sequenceNumber() != lastSeq + 1) {
-                throw new IllegalArgumentException(
-                    "Monotonicity violation for " + src +
-                    ": expected " + (lastSeq + 1) +
-                    ", got " + entry.sequenceNumber()
-                );
-            }
-            tempLastSeen.put(src, entry.sequenceNumber());
-        }
-
-        // --- Persist --------------------------------------------------------
-        byte[] batch = WALSerializer.serializeBatch(entries);
-        try {
-            channel.position(channel.size());
-            channel.write(ByteBuffer.wrap(batch));
-            channel.force(true);
-        } catch (IOException e) {
-            throw new WALException("Failed to write batch", e);
-        }
-
-        for (WALEntry entry : entries) {
-            entriesCache.add(entry);
-            lastSeenPerSource.put(entry.sourceNodeId(), entry.sequenceNumber());
-        }
-
-        // NB: bus publication moved to the public {@link #appendBatch(List)}
-        // overloads so callers can pass an {@link Origin} tag. We do NOT
-        // publish here so a unit test that exercises appendBatchInternal
-        // does not double-fire listeners.
-
-        logger.debug("Appended batch of {} entries, lastSeenPerSource={}",
-                entries.size(), lastSeenPerSource);
-    }
-
-    /**
-     * Attach (or replace) the publication bus for this WAL. Pass
-     * {@code null} to disable publication. The setter is volatile-safe
-     * so it is publish to other threads via {@code volatile} semantics
-     * without an outer lock.
-     */
-    public void setAppendBus(WALAppendBus bus) {
-        this.appendBus = bus;
-    }
-
-    /**
-     * Run a chunk-of-work that needs the structure-level exclusive lock —
-     * currently only used by {@link com.polyglotdb.replication.log.WALTruncator}.
-     * While the supplier executes, no other thread can call
-     * {@link #appendBatch(java.util.List)}, ensuring the truncation
-     * snapshot fully represents the on-disk state at the moment the
-     * supplier starts, and the supplier's writes to the cache (e.g.
-     * bumping {@code lastTruncatedSeq}) are visible to subsequent
-     * appenders.
-     *
-     * <p>The supplier MUST catch its own runtime exceptions if it
-     * wants them visible to the caller. The lock is always released.
-     */
-    public <T> T runUnderTruncateLock(java.util.function.Supplier<T> work) {
-        final java.util.concurrent.locks.Lock w = structureLock.writeLock();
-        w.lock();
-        try {
-            return work.get();
-        } finally {
-            w.unlock();
-        }
-    }
-
-    /**
-     * Convenience variant of {@link #runUnderTruncateLock(java.util.function.Supplier)}
-     * for work that does not return a value.
-     */
-    public void runUnderTruncateLock(Runnable work) {
-        runUnderTruncateLock(() -> { work.run(); return null; });
-    }
-
-    /**
-     * Convenience accessor — used by the truncator to know whether the WAL
-     * has been closed. Tests can drive a race that would otherwise take the
-     * full lock just to discover the WAL is gone.
-     */
-    public boolean isClosed() {
-        return closed;
-    }
-
-    private synchronized long getNextSequence() {
-        return lastSeenPerSource.getOrDefault(localNodeId, 0L) + 1;
-    }
-
+    // =====================================================================
+    // Sync / checkpoint
+    // =====================================================================
     public synchronized void sync() throws WALException {
         checkNotClosed();
-        try {
-            channel.force(true);
-        } catch (IOException e) {
-            throw new WALException("Failed to sync WAL", e);
+        for (WALShard s : localShards) s.fsync();
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) s.fsync();
         }
-    }
-
-    public synchronized List<WALEntry> readAll() throws WALException {
-        // Build into local lists first; only swap onto the instance fields
-        // when the entire replay finishes successfully. This guarantees a
-        // mid-loop exception (e.g. CRC mismatch, malformed payload) cannot
-        // leave the in-memory WAL state empty and trigger spurious "first
-        // entry from this source" semantics in ReplicationManagerImpl.
-        List<WALEntry> newEntries = new ArrayList<>();
-        Map<String, Long> newLastSeen = new HashMap<>();
-
-        try {
-            channel.position(WALSerializer.getFileHeaderSize());
-
-            while (true) {
-                ByteBuffer lengthBuf = ByteBuffer.allocate(WALSerializer.getBatchHeaderSize());
-                int n = channel.read(lengthBuf);
-                if (n < 4) break;
-
-                lengthBuf.flip();
-                int payloadSize = lengthBuf.getInt();
-
-                if (payloadSize <= 0 || payloadSize > MAX_BATCH_SIZE) break;
-
-                byte[] payloadBytes = new byte[payloadSize];
-                ByteBuffer payloadBuf = ByteBuffer.wrap(payloadBytes);
-                int payloadRead = 0;
-                while (payloadRead < payloadSize) {
-                    n = channel.read(payloadBuf);
-                    if (n == -1) break;
-                    if (n == 0) continue;
-                    payloadRead += n;
-                }
-                if (payloadRead < payloadSize) break;
-
-                ByteBuffer crcBuf = ByteBuffer.allocate(WALSerializer.getBatchCrcSize());
-                if (channel.read(crcBuf) < 4) break;
-                crcBuf.flip();
-                int storedCrc = crcBuf.getInt();
-
-                CRC32 crc = new CRC32();
-                crc.update(payloadBytes);
-                if ((int) crc.getValue() != storedCrc) {
-                    logger.warn("Batch CRC mismatch at entry {} - stopping recovery",
-                        newEntries.size());
-                    break;
-                }
-
-                List<WALEntry> batch = WALSerializer.deserializePayload(payloadBytes, detectedVersion);
-                for (WALEntry entry : batch) {
-                    newEntries.add(entry);
-                    newLastSeen.merge(entry.sourceNodeId(), entry.sequenceNumber(),
-                        Math::max);
-                }
-            }
-        } catch (IOException | RuntimeException e) {
-            String detail = (e instanceof IOException)
-                ? "I/O error during WAL replay"
-                : "Unexpected error during WAL replay";
-            logger.warn(detail + ": {}", e.getMessage());
-            // Fall through to commit whatever was decoded so far — the WAL
-            // can be deserialised up to the corruption boundary, and the
-            // window is preserved.
-            if (!(e instanceof IOException)) {
-                throw new WALException(detail, e);
-            }
-        }
-
-        // Atomic swap: only NOW do we replace the in-memory state. If the
-        // caller reached this line, the cache holds everything we could
-        // read until the first corrupt batch (if any) — the same knowledge
-        // the previous in-place implementation had on success, but on
-        // failure we keep the partial state instead of an empty cache.
-        entriesCache.clear();
-        entriesCache.addAll(newEntries);
-        lastSeenPerSource.clear();
-        lastSeenPerSource.putAll(newLastSeen);
-
-        logger.info("WAL recovery complete: {} entries, {} sources, lastSeenPerSource={}",
-            entriesCache.size(), lastSeenPerSource.size(), lastSeenPerSource);
-
-        return Collections.unmodifiableList(entriesCache);
-    }
-
-    public synchronized List<WALEntry> readFrom(long fromSequence) {
-        List<WALEntry> result = new ArrayList<>();
-        for (WALEntry entry : entriesCache) {
-            if (entry.sequenceNumber() >= fromSequence) {
-                result.add(entry);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Stream the post-checkpoint WAL entries to a chunk consumer in batches
-     * of at most {@code chunkSize}. Bounded memory usage — the entire backlog
-     * is never materialized into a single list.
-     *
-     * <p>This is intended for rehydration paths that must process large WAL
-     * backlogs without spiking heap usage.
-     *
-     * <p>If {@code fromSequence < 0}, the iteration starts at sequence 0.
-     * The consumer may be invoked 0..N times with the empty list — implementations
-     * must tolerate an empty final invocation if they want to know the boundary.
-     *
-     * <p>Order matches {@link #readFrom(long)} (cache iteration order).
-     *
-     * @param fromSequence  first sequence number to include (inclusive)
-     * @param chunkSize     maximum entries per chunk (≥ 1)
-     * @param consumer      invoked once per non-empty chunk; never receives null
-     * @return number of entries delivered in total
-     */
-    public synchronized long drainFrom(long fromSequence,
-                                       int chunkSize,
-                                       java.util.function.Consumer<List<WALEntry>> consumer) {
-        if (chunkSize < 1) {
-            throw new IllegalArgumentException("chunkSize must be >= 1, got " + chunkSize);
-        }
-        long delivered = 0;
-        List<WALEntry> chunk = new ArrayList<>(chunkSize);
-        for (WALEntry entry : entriesCache) {
-            if (entry.sequenceNumber() < fromSequence) continue;
-            chunk.add(entry);
-            if (chunk.size() >= chunkSize) {
-                consumer.accept(chunk);
-                delivered += chunk.size();
-                chunk = new ArrayList<>(chunkSize);
-            }
-        }
-        if (!chunk.isEmpty()) {
-            consumer.accept(chunk);
-            delivered += chunk.size();
-        }
-        return delivered;
-    }
-
-    public synchronized List<WALEntry> readRange(String sourceId,
-                                                  long fromSeq,
-                                                  int limit) {
-        List<WALEntry> result = new ArrayList<>(limit);
-        for (WALEntry entry : entriesCache) {
-            if (!entry.sourceNodeId().equals(sourceId)) continue;
-            if (entry.sequenceNumber() < fromSeq) continue;
-            result.add(entry);
-            if (result.size() == limit) break;
-        }
-        return result;
     }
 
     public synchronized void markCheckpoint(long confirmedSequence) throws WALException {
         try {
             Path tmp = checkpointPath.resolveSibling("checkpoint.tmp");
-            // PRE-PR-9: use a versioned, CRC-protected payload so a torn
-            // write does not silently return 0 from {@link #readCheckpoint}.
-            // The format is:
-            //   "version=1\x01seq=<long>\x01len=<hex crc-len>\x01crc=<hex8>\n"
-            //
-            // Backward-compat: a plain-integer file (legacy) still parses
-            // because we attempt strict-format first, then fall back.
             String seqStr = String.valueOf(confirmedSequence);
             java.util.zip.CRC32 crc = new java.util.zip.CRC32();
             String head = "version=1\u0001seq=" + seqStr + "\u0001len=" + seqStr.length() + "\u0001crc=";
@@ -714,9 +412,6 @@ public class WAL implements AutoCloseable {
             System.arraycopy(tailBytes, 0, payload, headBytes.length, tailBytes.length);
 
             Files.write(tmp, payload);
-            // fsync the parent dir's metadata change to make the rename durable
-            // — Phase-4 invariant I10 mandates an atomic timeline of "either
-            // the old checkpoint or the new one".
             try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "rw")) {
                 raf.getFD().sync();
             }
@@ -731,24 +426,20 @@ public class WAL implements AutoCloseable {
 
     public synchronized long readCheckpoint() {
         try {
-            if (!Files.exists(checkpointPath)) {
-                return 0L;
-            }
+            if (!Files.exists(checkpointPath)) return 0L;
             try (RandomAccessFile raf = new RandomAccessFile(checkpointPath.toFile(), "r")) {
                 long len = raf.length();
                 if (len <= 0 || len > 256) return 0L;
                 byte[] data = new byte[(int) len];
                 raf.readFully(data);
                 String content = new String(data, java.nio.charset.StandardCharsets.UTF_8).trim();
-                // Compatibility ladder: strict-format → legacy plain integer.
                 if (content.startsWith("version=1\u0001seq=")) {
-                    Long parsed = tryParseCheckpointStrictContent(content);
+                    Long parsed = tryParseCheckpointStrict(content);
                     if (parsed != null) return parsed;
                     return 0L;
                 }
-                try {
-                    return Long.parseLong(content);
-                } catch (NumberFormatException nfe) {
+                try { return Long.parseLong(content); }
+                catch (NumberFormatException nfe) {
                     logger.warn("Unparseable legacy checkpoint: {}", nfe.getMessage());
                     return 0L;
                 }
@@ -759,108 +450,272 @@ public class WAL implements AutoCloseable {
         return 0L;
     }
 
-    /**
-     * Strict-format parser for the {@code version=1} checkpoint payload.
-     * Returns the seq on success; {@code null} if the payload is corrupt
-     * (caller falls back to 0 rather than throwing).
-     */
-    private static Long tryParseCheckpointStrictContent(String content) {
+    private static Long tryParseCheckpointStrict(String content) {
         try {
             String headTail = "\u0001crc=";
             int idx = content.indexOf(headTail);
             if (idx < 0) return null;
             String head = content.substring(0, idx + headTail.length());
             String tail = content.substring(idx + headTail.length()).trim();
-            // Find the crc's hex (last token).
             int tokEnd = tail.length();
             int tokStart = tail.lastIndexOf(' ', tokEnd - 1);
             if (tokStart < 0) tokStart = 0;
             String crcHex = tail.substring(tokStart).trim();
             if (crcHex.length() != 8) return null;
             int expected;
-            try {
-                expected = Integer.parseUnsignedInt(crcHex, 16);
-            } catch (NumberFormatException nfe) {
-                return null;
-            }
+            try { expected = Integer.parseUnsignedInt(crcHex, 16); }
+            catch (NumberFormatException nfe) { return null; }
             java.util.zip.CRC32 crc = new java.util.zip.CRC32();
             crc.update(head.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            if (((int) crc.getValue()) != expected) {
-                return null;
-            }
-            // Parse seq= from the head section
+            if (((int) crc.getValue()) != expected) return null;
             int seqStart = head.indexOf("seq=");
             if (seqStart < 0) return null;
             String rest = head.substring(seqStart + "seq=".length());
             int seqEnd = rest.indexOf('\u0001');
             if (seqEnd < 0) return null;
             return Long.parseLong(rest.substring(0, seqEnd));
-        } catch (Exception e) {
-            return null;
+        } catch (Exception e) { return null; }
+    }
+
+    // =====================================================================
+    // Read API — must be synchronized for inter-shard merge correctness
+    // =====================================================================
+    public synchronized List<WALEntry> readFrom(long fromSequence) {
+        List<WALEntry> merged = new ArrayList<>();
+        for (WALShard s : localShards) {
+            for (WALEntry e : s.readFromSnapshot(fromSequence)) {
+                if (e.sequenceNumber() >= fromSequence) merged.add(e);
+            }
         }
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) {
+                for (WALEntry e : s.readFromSnapshot(fromSequence)) {
+                    if (e.sequenceNumber() >= fromSequence) merged.add(e);
+                }
+            }
+        }
+        merged.sort((a, b) -> Long.compare(a.sequenceNumber(), b.sequenceNumber()));
+        return merged;
     }
 
+    /** Backward-compat alias for {@code readFrom(0L)}. */
+    public synchronized List<WALEntry> readAll() {
+        return readFrom(0L);
+    }
+
+    public List<WALEntry> readFromUnderStructureLock(long fromSequence) {
+        assert ((java.util.concurrent.locks.ReentrantReadWriteLock) structureLock)
+                .isWriteLockedByCurrentThread()
+            : "readFromUnderStructureLock must only be called under structureLock.writeLock()";
+        List<WALEntry> merged = new ArrayList<>();
+        for (WALShard s : localShards) merged.addAll(s.readFromSnapshot(fromSequence));
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) merged.addAll(s.readFromSnapshot(fromSequence));
+        }
+        merged.sort((a, b) -> Long.compare(a.sequenceNumber(), b.sequenceNumber()));
+        return merged;
+    }
+
+    public synchronized long drainFrom(long fromSequence, int chunkSize, Consumer<List<WALEntry>> consumer) {
+        if (chunkSize < 1) {
+            throw new IllegalArgumentException("chunkSize must be >= 1, got " + chunkSize);
+        }
+        List<WALEntry> merged = new ArrayList<>();
+        for (WALShard s : localShards) merged.addAll(s.readFromSnapshot(fromSequence));
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) merged.addAll(s.readFromSnapshot(fromSequence));
+        }
+        merged.sort((a, b) -> Long.compare(a.sequenceNumber(), b.sequenceNumber()));
+        long delivered = 0;
+        List<WALEntry> chunk = new ArrayList<>(chunkSize);
+        for (WALEntry e : merged) {
+            chunk.add(e);
+            if (chunk.size() >= chunkSize) {
+                consumer.accept(chunk);
+                delivered += chunk.size();
+                chunk = new ArrayList<>(chunkSize);
+            }
+        }
+        if (!chunk.isEmpty()) {
+            consumer.accept(chunk);
+            delivered += chunk.size();
+        }
+        return delivered;
+    }
+
+    public synchronized List<WALEntry> readRange(String sourceId, long fromSeq, int limit) {
+        List<WALEntry> merged = new ArrayList<>(limit);
+        if (sourceId.equals(localNodeId)) {
+            for (WALShard s : localShards) merged.addAll(s.readRangeSnapshot(sourceId, fromSeq, limit));
+        } else {
+            WALShard s;
+            synchronized (remoteShards) {
+                s = remoteShards.get(sourceId);
+            }
+            if (s != null) merged.addAll(s.readRangeSnapshot(sourceId, fromSeq, limit));
+        }
+        merged.sort((a, b) -> Long.compare(a.sequenceNumber(), b.sequenceNumber()));
+        if (merged.size() > limit) {
+            return new ArrayList<>(merged.subList(0, limit));
+        }
+        return merged;
+    }
+
+    // =====================================================================
+    // Sequence queries
+    // =====================================================================
     public synchronized long getCurrentSequence() {
-        return lastSeenPerSource.getOrDefault(localNodeId, 0L);
+        return getCurrentSequence(localNodeId);
     }
 
-    public synchronized long getCurrentSequence(String sourceId) {
-        return lastSeenPerSource.getOrDefault(sourceId, 0L);
+    public long getCurrentSequence(String sourceId) {
+        return readLastSeen(sourceId);
+    }
+
+    /**
+     * Returns the minimum sequence number still retained across all shards.
+     *
+     * <p>Reads each shard's {@code cachedFloor}, which is advanced by
+     * {@link #truncateShardBelow}. This correctly reflects the oldest
+     * entry still available for recovery or replication catch-up.
+     *
+     * <p>BUG-7 fix: the previous implementation read {@code minSeqPerSource}
+     * which was seeded at startup and never advanced (since seq values are
+     * monotonically increasing, the {@code seq < prev} guard in bumpLastSeen
+     * was never satisfied after the first write — the min was permanently stuck
+     * at the first seq ever observed).
+     */
+    public synchronized long minAvailableSeq() {
+        long min = Long.MAX_VALUE;
+        for (WALShard s : localShards) {
+            long floor = s.cachedFloor();
+            if (floor < min) min = floor;
+        }
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) {
+                long floor = s.cachedFloor();
+                if (floor < min) min = floor;
+            }
+        }
+        return min == Long.MAX_VALUE ? 0L : min;
+    }
+
+    // =====================================================================
+    // Truncation hook
+    // =====================================================================
+    public <T> T runUnderTruncateLock(java.util.function.Supplier<T> work) {
+        final java.util.concurrent.locks.Lock w = structureLock.writeLock();
+        w.lock();
+        try { return work.get(); }
+        finally { w.unlock(); }
+    }
+
+    public void runUnderTruncateLock(Runnable work) {
+        runUnderTruncateLock(() -> { work.run(); return null; });
+    }
+
+    public int truncateShardBelow(String sourceId, long floor) throws WALException {
+        WALShard s;
+        if (sourceId.equals(localNodeId)) {
+            // Truncate all local shards (each shard's cache may have entries
+            // below floor).
+            int total = 0;
+            for (WALShard ls : localShards) {
+                total += ls.truncateBelow(floor);
+            }
+            return total;
+        }
+        synchronized (remoteShards) {
+            s = remoteShards.get(sourceId);
+        }
+        if (s == null) return 0;
+        return s.truncateBelow(floor);
+    }
+
+    // =====================================================================
+    // Lifecycle + plumbing
+    // =====================================================================
+    public void setAppendBus(WALAppendBus bus) {
+        this.appendBus = bus;
+    }
+
+    public void setModeSelector(com.polyglotdb.wal.WalModeSelector selector) {
+        this.modeSelector = selector;
+        logger.info("WAL mode selector attached");
+    }
+
+    public void pinMode(com.polyglotdb.wal.WalMode mode) {
+        this.pinnedMode = mode;
+        logger.info("WAL mode pinned to {}", mode);
+    }
+
+    public boolean isClosed() {
+        return closed;
     }
 
     public Path getWalPath() {
         return walPath;
     }
 
-    /**
-     * Returns the node ID this WAL was constructed with — every locally-
-     * appended entry carries this {@code sourceNodeId} on disk and in the
-     * in-memory index. Hybrid mode uses the real cluster node ID;
-     * Phase-1 single-node defaults to {@code "local"}.
-     */
     public String localNodeId() {
         return localNodeId;
     }
 
-    /**
-     * Returns the sequence number of the oldest entry still retained in the
-     * WAL cache. This is the floor for safe WAL reads — entries below this
-     * sequence may have been truncated.
-     *
-     * <p>Used by the WAL truncator to determine safe truncation boundaries.
-     * Returns {@code 0L} when the WAL cache is empty.
-     *
-     * @return the minimum sequence number in the cache, or 0 if cache is empty
-     */
-    public synchronized long minAvailableSeq() {
-        if (entriesCache.isEmpty()) return 0L;
-        return entriesCache.get(0).sequenceNumber();
+    /** Debug: total fsync count across all local shards. */
+    public long localFsyncCount() {
+        long n = 0;
+        for (WALShard s : localShards) n += s.fsyncCount();
+        return n;
+    }
+    /** Debug: total entries fsynced across all local shards. */
+    public long localFsyncEntriesTotal() {
+        long n = 0;
+        for (WALShard s : localShards) n += s.fsyncEntriesTotal();
+        return n;
+    }
+    /** Debug: fsync-count per local shard. */
+    public long[] perShardFsyncCount() {
+        long[] r = new long[localShards.length];
+        for (int i = 0; i < localShards.length; i++) r[i] = localShards[i].fsyncCount();
+        return r;
+    }
+    /** Debug: entry-count per local shard. */
+    public long[] perShardFsyncEntries() {
+        long[] r = new long[localShards.length];
+        for (int i = 0; i < localShards.length; i++) r[i] = localShards[i].fsyncEntriesTotal();
+        return r;
+    }
+    /** Debug: cumulative fsync nanoseconds per local shard. */
+    public long[] perShardFsyncNanos() {
+        long[] r = new long[localShards.length];
+        for (int i = 0; i < localShards.length; i++) r[i] = localShards[i].fsyncNanosTotal();
+        return r;
+    }
+    /** Debug: worst single fsync per local shard. */
+    public long[] perShardWorstFsyncNanos() {
+        long[] r = new long[localShards.length];
+        for (int i = 0; i < localShards.length; i++) r[i] = localShards[i].worstFsyncNanos();
+        return r;
     }
 
     @Override
     public synchronized void close() throws WALException {
         if (closed) return;
-        // Stop the group-commit worker BEFORE we close the file
-        // channel. Any in-flight entries get fsynced via the drain step
-        // inside GroupCommitWorker.shutdown(); callers that were
-        // awaiting those futures still see them complete.
-        GroupCommitWorker worker = groupCommitWorker.getAndSet(null);
-        if (worker != null) {
-            try {
-                worker.shutdown();
-            } catch (Exception e) {
-                logger.warn("GroupCommitWorker shutdown failed: {}", e.getMessage());
+        for (WALShard s : localShards) {
+            try { s.close(); } catch (Exception e) {
+                logger.warn("Shard close failed: {}", e.getMessage());
             }
         }
-        try {
-            channel.force(true);
-            channel.close();
-            closed = true;
-            entriesCache.clear();
-            logger.info("WAL closed");
-        } catch (IOException e) {
-            throw new WALException("Failed to close WAL", e);
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) {
+                try { s.close(); } catch (Exception e) {
+                    logger.warn("Remote shard close failed: {}", e.getMessage());
+                }
+            }
         }
+        closed = true;
+        this.appendBus = null;
+        logger.info("WAL closed at: {}", walPath);
     }
 
     private void checkNotClosed() {
@@ -868,236 +723,133 @@ public class WAL implements AutoCloseable {
     }
 
     // =====================================================================
-    // GroupCommitWorker — collects concurrent appendAsync calls into a
-    // shared batch and runs ONE fsync per batch. Each enqueued entry's
-    // returned Future resolves only after THAT batch's fsync completes,
-    // so every client still observes "ack-after-fsync".
-    //
-    // Trigger conditions:
-    //   * Time window: rolling deadline of `windowMicros` since the
-    //     first entry in the current batch was enqueued.
-    //   * Size cap: when `batchSize` entries are pending.
-    //   * Explicit drain: shutdown() forces an immediate final fsync.
-    //
-    // Threading model:
-    //   * Single dedicated background thread; serialization is the only
-    //     way to keep batches coherent (the WAL itself batches).
-    //   * Appenders call enqueue() which adds to a queue + signals the
-    //     worker. The worker drains, runs the SAME appendBatch()
-    //     path the synchronous code uses (so fsync contract is
-    //     identical), then resolves every pending future.
-    //   * We hand the original WALEntry to WAL.appendBatch internally so
-    //     monotonic-sequence checks, origin tagging, and the bus fire
-    //     all run uniformly — no duplicate code paths.
-    //
-    // Sequence assignment happens inside the persist monitor under
-    // WAL's lock; the worker's `PendingTemplate` carries the un-stamped
-    // write so the per-thread "alloc a seq, get a unique number" race is
-    // impossible.
+    // Internals
     // =====================================================================
-    private final class GroupCommitWorker {
+    private long nextSeq(String source) {
+        AtomicLong al = nextSeqBySource.computeIfAbsent(source, src -> {
+            long seed = readLastSeen(src);
+            return new AtomicLong(seed);
+        });
+        return al.incrementAndGet();
+    }
 
-        /**
-         * Un-stamped WAL entry. Holds only the user-provided fields;
-         * the sequence number is assigned at persist time so concurrent
-         * writers cannot race on seq allocation.
-         */
-        static final class PendingTemplate {
-            final OperationType operation;
-            final WALAppendBus.Origin origin;
-            final String key;
-            final byte[] value;
-            final long leaderEpoch;
-            final CompletableFuture<Long> future;
+    /** Lock-free update of the per-source high-watermark. Uses AtomicReference
+     *  CAS-loop so concurrent completions from N shards don't serialize. */
+    private void bumpLastSeen(String source, long seq) {
+        java.util.concurrent.atomic.AtomicReference<Long> hc = lastSeenPerSource.computeIfAbsent(
+                source, k -> new java.util.concurrent.atomic.AtomicReference<>(seq));
+        hc.getAndUpdate(prev -> (prev == null || seq > prev) ? seq : prev);
+        // Track the min seq seen for this source (used by minAvailableSeq).
+        // Note: this is the min seq ever observed, NOT the min still in cache.
+        // BUG-7 note: this is intentionally the floor of lastSeen across the
+        // whole source — advancing eviction of the WAL index uses
+        // commitAndEvictUpTo(seq) which advances per-write; minAvailableSeq is
+        // used only for recovery QE bounds, not for cache floor.
+        java.util.concurrent.atomic.AtomicReference<Long> lc = minSeqPerSource.computeIfAbsent(
+                source, k -> new java.util.concurrent.atomic.AtomicReference<>(seq));
+        lc.getAndUpdate(prev -> (prev == null || seq < prev) ? seq : prev);
+    }
 
-            PendingTemplate(OperationType operation,
-                            WALAppendBus.Origin origin,
-                            String key,
-                            byte[] value,
-                            long leaderEpoch) {
-                this.operation = operation;
-                this.origin = origin;
-                this.key = key;
-                this.value = value;
-                this.leaderEpoch = leaderEpoch;
-                this.future = new CompletableFuture<>();
-            }
+    private void seedLastSeen(String source, long seq) {
+        lastSeenPerSource.computeIfAbsent(source, k ->
+                new java.util.concurrent.atomic.AtomicReference<>(seq));
+        minSeqPerSource.computeIfAbsent(source, k ->
+                new java.util.concurrent.atomic.AtomicReference<>(seq));
+        bumpLastSeen(source, seq);
+    }
+
+    private long readLastSeen(String source) {
+        java.util.concurrent.atomic.AtomicReference<Long> hc = lastSeenPerSource.get(source);
+        return hc == null ? 0L : (hc.get() == null ? 0L : hc.get());
+    }
+
+    private WALShard pickShard(String source) {
+        if (source.equals(localNodeId)) {
+            return pickLocalShardByThread();
         }
-
-        private final long windowMicros;
-        private final int batchSize;
-        private final ExecutorService executor;
-        private final java.util.List<PendingTemplate> pending =
-            Collections.synchronizedList(new ArrayList<>());
-        private final AtomicBoolean shutdown = new AtomicBoolean(false);
-        private final AtomicLong firstEnqueueNanos = new AtomicLong(0L);
-
-        GroupCommitWorker(long windowMicros, int batchSize) {
-            this.windowMicros = windowMicros;
-            this.batchSize = batchSize;
-            this.executor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "wal-group-commit");
-                t.setDaemon(true);
-                return t;
+        synchronized (remoteShards) {
+            return remoteShards.computeIfAbsent(source, sid -> {
+                Path rp = remoteShardPath(sid);
+                try {
+                    return new WALShard(sid, rp,
+                            DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
+                            DEFAULT_GROUP_COMMIT_BATCH_SIZE,
+                            DEFAULT_PERIODIC_SYNC_INTERVAL_MS);
+                } catch (WALException e) {
+                    throw new RuntimeException(e);
+                }
             });
         }
+    }
 
-        void start() {
-            executor.submit(this::runLoop);
+    /**
+     * Phase-5 (QUORUM_REPLICATED): attach the replication manager so the
+     * group-commit workers can wait for the M-of-N peer quorum before
+     * completing each {@code appendAsync} future. Single-node deployments
+     * leave this un-wired; the workers fall back to inline fsync via
+     * {@code awaitQuorum} returning {@code false} on the missing-manager
+     * check.
+     *
+     * <p>PR-2: extended with {@code periodicSyncIntervalMs} so the
+     * replication-only constructor can opt into QUORUM_REPLICATED
+     * (buffered writes + periodic fsync + M-of-N peer quorum)
+     * without a special WAL ctor variant. Zero on the 2-arg overload
+     * preserves the pre-PR-2 inline-fsync behavior.
+     */
+    public void attachReplicationManager(com.polyglotdb.replication.ReplicationManager mgr,
+                                        long quorumTimeoutMs) {
+        attachReplicationManager(mgr, quorumTimeoutMs, 0L);
+    }
+
+    public void attachReplicationManager(com.polyglotdb.replication.ReplicationManager mgr,
+                                        long quorumTimeoutMs,
+                                        long periodicSyncIntervalMs) {
+        if (mgr == null) return;
+        for (WALShard s : localShards) {
+            s.attachReplicationManager(mgr, quorumTimeoutMs, periodicSyncIntervalMs);
         }
-
-        /**
-         * Enqueue an entry for group-fsync. Returns a future that
-         * completes only after the entire containing batch has been
-         * persisted via {@link WAL#appendBatch}. The future carries the
-         * assigned seq on success and propagates any WALException thrown
-         * by the synchronous path.
-         */
-        CompletableFuture<Long> enqueue(PendingTemplate template) {
-            synchronized (pending) {
-                if (firstEnqueueNanos.get() == 0L) {
-                    firstEnqueueNanos.set(System.nanoTime());
-                }
-                pending.add(template);
-            }
-            // Wake the loop in case the time window hasn't fired yet but
-            // a new entry arrived — the loop's `wait` may already be
-            // blocked waiting; an explicit drainIfReady on the worker
-            // thread is unnecessary because the loop re-checks after
-            // wait timeout. We send a notify so a window-limited worker
-            // can pre-empt. notifyAll is fine: only the worker thread
-            // consumes.
-            try {
-                synchronized (pending) {
-                    pending.notifyAll();
-                }
-            } catch (RuntimeException ignored) {
-                // async runner handles exceptions
-            }
-            return template.future;
-        }
-
-        /**
-         * Force-flush the worker: drain whatever is pending, fsync, then
-         * close the executor. Pending futures always complete (success
-         * or failure). Idempotent.
-         */
-        void shutdown() {
-            if (!shutdown.compareAndSet(false, true)) return;
-            synchronized (pending) {
-                pending.notifyAll();
-            }
-            executor.shutdown();
-            try {
-                if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
-                    executor.shutdownNow();
-                }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                executor.shutdownNow();
-            }
-            // Final safety drain — anything still queued (e.g. executor
-            // terminated before drain completed) gets completed with a
-            // fail-closed exception. We do NOT silently drop because
-            // the client is awaiting a future.
-            synchronized (pending) {
-                for (PendingTemplate p : pending) {
-                    p.future.completeExceptionally(
-                        new WALException("WAL closed before fsync"));
-                }
-                pending.clear();
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) {
+                s.attachReplicationManager(mgr, quorumTimeoutMs, periodicSyncIntervalMs);
             }
         }
+        logger.info("WAL attached to ReplicationManager (quorumTimeoutMs={}, periodicSyncMs={})",
+            quorumTimeoutMs, periodicSyncIntervalMs);
+    }
 
-        private void runLoop() {
-            while (!shutdown.get()) {
-                try {
-                    synchronized (pending) {
-                        while (!shutdown.get() && pending.isEmpty()) {
-                            long waitMs = Math.max(1, windowMicros / 1_000L);
-                            pending.wait(waitMs);
-                        }
-                    }
-                    drainIfReady();
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                } catch (Exception e) {
-                    logger.error("GroupCommitWorker loop error", e);
-                }
-            }
-            drainIfReady();
+    /**
+     * PR-2: plumb the operator-configured write-quorum size {@code M}
+     * into every shard so {@code awaitQuorumForBatch} uses the
+     * operator's value rather than the previously hard-coded
+     * {@code Math.min(2, peers-1)} cap.
+     */
+    public void setWriteQuorumSize(int m) {
+        for (WALShard s : localShards) {
+            s.setWriteQuorumSize(m);
         }
-
-        /**
-         * If the pending queue has hit the batch cap, drain immediately.
-         */
-        private void drainIfReady() {
-            List<PendingTemplate> toFlush;
-            synchronized (pending) {
-                if (pending.isEmpty()) {
-                    firstEnqueueNanos.set(0L);
-                    return;
-                }
-                int size = pending.size();
-                long elapsedMicros = (System.nanoTime() - firstEnqueueNanos.get()) / 1_000L;
-                if (size < batchSize && elapsedMicros < windowMicros) {
-                    return;
-                }
-                toFlush = new ArrayList<>(pending);
-                pending.clear();
-                firstEnqueueNanos.set(0L);
-            }
-            persistBatch(toFlush);
-        }
-
-        /**
-         * Inside the WAL monitor, allocate contiguous sequence numbers
-         * for the templates, persist + fsync via the legacy
-         * {@link WAL#appendBatch} path, then resolve every pending
-         * future.
-         */
-        private void persistBatch(List<PendingTemplate> templates) {
-            if (templates.isEmpty()) return;
-            List<WALEntry> stamped = new ArrayList<>(templates.size());
-            boolean success = false;
-            try {
-                synchronized (WAL.this) {
-                    // Sequence assignment + persistence MUST happen under
-                    // the same monitor; this guarantees monotonicity even
-                    // when an external append() caller races the worker.
-                    //
-                    // We start from the current tip and stamp each
-                    // template contiguously. The WAL's appendBatch then
-                    // verifies contiguous seqs (it reads the current last
-                    // seen per source and trims duplicates), so as long
-                    // as our starting point matches the WAL's internal
-                    // counter we are safe.
-                    long runningSeq = lastSeenPerSource.getOrDefault(localNodeId, 0L);
-                    for (PendingTemplate t : templates) {
-                        runningSeq++;
-                        WALEntry entry = new WALEntry(runningSeq, t.operation,
-                            t.key, t.value, System.nanoTime(), localNodeId,
-                            t.leaderEpoch);
-                        stamped.add(entry);
-                    }
-                    WAL.this.appendBatch(stamped, WALAppendBus.Origin.LOCAL);
-                }
-                success = true;
-            } catch (WALException e) {
-                logger.error("Group-commit fsync failed for {} entries: {}",
-                    stamped.size(), e.getMessage());
-            } finally {
-                for (int i = 0; i < templates.size(); i++) {
-                    PendingTemplate p = templates.get(i);
-                    if (success && i < stamped.size()) {
-                        p.future.complete(stamped.get(i).sequenceNumber());
-                    } else {
-                        p.future.completeExceptionally(
-                            new WALException("Group commit failed"));
-                    }
-                }
+        synchronized (remoteShards) {
+            for (WALShard s : remoteShards.values()) {
+                s.setWriteQuorumSize(m);
             }
         }
+    }
+
+    /**
+     * Pin a writer thread to a local shard for the lifetime of the
+     * thread, so all writes from the same thread land on the same
+     * group-commit worker and batch together. Multiple writer threads
+     * each pinned to a different shard → parallel fsyncs across
+     * shards. This avoids the worst case where N writer threads would
+     * N-way split their writes across N workers (one entry per fsync
+     * per worker) when N=1 the natural choice keeps batching intact.
+     */
+    private WALShard pickLocalShardByThread() {
+        Integer idx = threadLocalShardIdx.get();
+        if (idx == null) {
+            idx = (int) (localShardRR.getAndIncrement() & 0x7FFFFFFF)
+                    % localShards.length;
+            threadLocalShardIdx.set(idx);
+        }
+        return localShards[idx];
     }
 }

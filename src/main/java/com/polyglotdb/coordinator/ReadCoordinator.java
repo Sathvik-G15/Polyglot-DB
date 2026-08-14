@@ -143,20 +143,33 @@ public class ReadCoordinator {
     }
 
     private byte[] getWithRouter(String key) throws StorageException {
+        // PRE-PR-6 FIX: only count the FINAL hit/miss per user read.
+        // When the selected engine returns null we fall back to primary;
+        // we used to record both as misses which inflated per-engine
+        // read counters and corrupted the WorkloadTracker ratios used by
+        // {@link OperationRouter}'s read-heavy routing heuristics. Now we
+        // record the selected engine as a "tried" miss only when it was
+        // healthy, and record the final primary lookup separately.
         StorageEngine selectedEngine = router.selectForRead(key);
 
         if (selectedEngine != null) {
-            long engineStart = System.nanoTime();
+            long t0 = System.nanoTime();
             byte[] value = selectedEngine.get(key);
             if (tracker != null) {
                 tracker.recordRead(selectedEngine.getType(),
-                    System.nanoTime() - engineStart, value != null);
+                    System.nanoTime() - t0, value != null);
             }
             if (value != null) {
                 return value;
             }
+            // Selected miss — fall through to primary. The selected engine
+            // miss is already recorded above with hit=false; only the
+            // primary lookup is recorded if the primary returns a value.
         } else {
-            logger.debug("GET key={} → router returned null, going to primary", key);
+            // PR-6: when the router returned the no-engine-healthy
+            // sentinel we go straight to primary. The user-level read was
+            // already counted at the top of {@link #get(String)}.
+            logger.debug("GET key={} → router returned the no-engine-healthy sentinel, going to primary", key);
         }
 
         long primaryStart = System.nanoTime();

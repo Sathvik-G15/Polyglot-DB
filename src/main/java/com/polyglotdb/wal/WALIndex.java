@@ -32,6 +32,20 @@ import java.util.concurrent.atomic.AtomicLong;
  * drop matching entries from the index. Time-based eviction is
  * intentionally not used because it can break read-your-writes.
  *
+ * <p><b>Concurrency design:</b> {@link #byKey} is a
+ * {@link java.util.concurrent.ConcurrentHashMap} whose bucket-level
+ * locking would normally allow concurrent {@code compute()} calls on
+ * distinct keys. We deliberately take the same monitor (the
+ * {@code byKey} instance) at the head of {@link #put(String, WALEntry)}
+ * AND {@link #evictUpToSequence(long)}. The reason is the cross-map
+ * invariant between {@code byKey}, {@code bySeq} and {@code count}:
+ * the CHM bin-lock only protects CHM-internal state, leaving the trio
+ * observable in inconsistent states from another thread. Putting the
+ * synchronized block at this granularity costs some parallelism on
+ * the writer path in exchange for atomicity across all three mutable
+ * structures. Do not remove the {@code synchronized(byKey)} block
+ * without first providing equivalent atomicity for the auxiliary maps.
+ *
  * <p><b>Phase-3 internals:</b>
  *
  * <ul>
@@ -120,10 +134,15 @@ public class WALIndex {
 
         long newSeq = entry.sequenceNumber();
         if (oldSeq[0] != -1L) {
+            // Overwrite path: remove the stale bySeq slot for the old sequence.
+            // count does NOT change — net entry count is unchanged on overwrite.
             bySeq.remove(oldSeq[0], key);
+        } else {
+            // True insert: a new distinct key is entering the index.
+            // BUG-N2 FIX: only increment count on true inserts, not on overwrites.
+            count.incrementAndGet();
         }
         bySeq.put(newSeq, key);
-        count.incrementAndGet();
 
         if (count.get() > maxEntries) {
             logger.warn(
@@ -165,20 +184,19 @@ public class WALIndex {
      * @param key the key to remove, must not be null
      */
     public void remove(String key) {
-        WALEntry removed = byKey.remove(key);
-        if (removed != null) {
-            // Sweep bySeq for stale slots pointing at this key.
-            bySeq.values().removeIf(key::equals);
-            long seq = removed.sequenceNumber();
-            // If byKey removed a value whose seq is still pinned
-            // (e.g. an entry was already in bySeq that we did NOT just
-            // add), the cleanup removes it. Re-add the live mapping.
-            // Re-adding is bounded: at most one stray entry to fix
-            // per remove() call.
-            if (bySeq.get(seq) == null) {
-                bySeq.put(seq, key);
+        // BUG-N1 FIX: acquire the same monitor as put() and evictUpToSequence()
+        // so the byKey ↔ bySeq ↔ count trio is mutated atomically. The previous
+        // implementation was un-synchronized, violating the concurrency contract.
+        synchronized (byKey) {
+            WALEntry removed = byKey.remove(key);
+            if (removed != null) {
+                // BUG-N1 FIX: use conditional remove(seq, key) instead of the
+                // O(n) values().removeIf sweep. The previous code cleared the
+                // mapping then unconditionally re-inserted it, leaving a phantom
+                // entry in bySeq whose byKey counterpart no longer existed.
+                bySeq.remove(removed.sequenceNumber(), key);
+                count.decrementAndGet();
             }
-            count.decrementAndGet();
         }
     }
 
@@ -199,6 +217,14 @@ public class WALIndex {
      *                                engine has confirmed applied and fsynced
      */
     public void evictUpToSequence(long confirmedEngineSequence) {
+        // Synchronize on the same monitor as put() so the count atomically
+        // reflects the byKey ↔ bySeq ↔ count trio. Without this lock, a
+        // concurrent put() that overwrites a key with a higher seq AFTER
+        // we have polled the lower-seq entry out of bySeq would leave the
+        // count incremented despite the entry never being re-evicted —
+        // a slow count leak over time. Eviction runs per-batch-ack so
+        // serializing with put is acceptable.
+        synchronized (byKey) {
         // NavigableMap.headMap returns a view of all keys <= the
         // argument. We poll the first entry repeatedly because each
         // poll is O(log n) and head is updated.
@@ -216,6 +242,7 @@ public class WALIndex {
                 byKey.remove(key);
                 count.decrementAndGet();
             }
+        }
         }
     }
 

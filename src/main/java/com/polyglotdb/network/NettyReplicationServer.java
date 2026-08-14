@@ -14,6 +14,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class NettyReplicationServer {
     private static final Logger logger = LoggerFactory.getLogger(NettyReplicationServer.class);
@@ -26,6 +27,8 @@ public class NettyReplicationServer {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
+    /** Phase-3 audit fix: idempotency gate so a double-stop is safe. */
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     public Channel serverChannel() {
         return serverChannel;
@@ -47,6 +50,9 @@ public class NettyReplicationServer {
     }
 
     public void start() throws InterruptedException {
+        if (stopped.get()) {
+            throw new IllegalStateException("NettyReplicationServer has been stopped and cannot be restarted");
+        }
         bossGroup = new NioEventLoopGroup(1, new DefaultThreadFactory("replication-server-boss"));
         workerGroup = new NioEventLoopGroup(
             config.httpThreadPoolSize(),
@@ -76,11 +82,28 @@ public class NettyReplicationServer {
     }
 
     public void stop() {
+        // Phase-3 audit fix: idempotent stop. Pre-fix a second call
+        // re-invoked shutdownGracefully() on already-shut groups and
+        // re-closed the channel; not catastrophic but pollutes logs.
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
         if (serverChannel != null) {
-            serverChannel.close();
+            try {
+                serverChannel.close().sync();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                serverChannel = null;
+            }
         }
         if (bossGroup != null) {
             bossGroup.shutdownGracefully();
+            try {
+                bossGroup.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         if (workerGroup != null) {
             workerGroup.shutdownGracefully();

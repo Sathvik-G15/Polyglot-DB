@@ -85,6 +85,7 @@ public class ControlPlaneConfig {
             throw new IllegalArgumentException(
                 "Single-node mode requires exactly 1 peer, got " + peers.size());
         }
+        properties.validate();
     }
 
     private void initRaftGroup() {

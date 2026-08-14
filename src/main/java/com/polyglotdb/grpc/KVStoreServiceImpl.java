@@ -49,11 +49,39 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
     // ------ lease-aware write helpers ------
 
     /**
-     * Pull the {@code leaderId} out of a {@link
-     * com.polyglotdb.hybrid.NotLeaderException} by unwrapping the
-     * {@code StorageException} that {@link KVStore#put(String, byte[])}
-     * wraps it in. When the error is a {@code NotLeaderException} the
-     * trailer metadata is enriched with the leader hint.
+     * Walk the {@link Throwable#getCause()} chain looking for a
+     * {@link com.polyglotdb.hybrid.NotLeaderException}; returns true if
+     * one is found. Used by every RPC that maps NotLeaderException
+     * onto {@code FAILED_PRECONDITION} with a leader-id trailer.
+     *
+     * <p>Architectural fix (Phase-3 surface 2.x): pre-fix, both
+     * {@link #put} and {@link #delete} only inspected
+     * {@link Throwable#getCause()} at depth 1, which is brittle when
+     * the path is wrapped (any wrapper layer — a {@code CompletionException},
+     * an executor wrapper, a future unwrapper — short-circuits the
+     * depth-1 test and silently drops the leader hint). The walk on
+     * the cause chain matches the {@link #maybeAttachLeaderHint(Throwable,
+     * Metadata)} pattern that already lives here.
+     */
+    private static boolean isWrappedNotLeaderException(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof com.polyglotdb.hybrid.NotLeaderException) {
+                return true;
+            }
+            if (c == c.getCause()) break;  // self-loop guard
+        }
+        return false;
+    }
+
+    /**
+     * Walk the {@link com.polyglotdb.hybrid.NotLeaderException} chain
+     * and attach the leader-id trailer when found. Used by the FAILED_PRECONDITION
+     * branches of every RPC that maps a NotLeaderException.
+     *
+     * <p>Mirrors the pre-existing depth-1 walk, but uses the same chain-walk
+     * pattern as {@link #isWrappedNotLeaderException} so any wrapper layer
+     * (CompletionException, executor wrapper, future-unwrap) does not lose
+     * the hint.
      */
     private static void maybeAttachLeaderHint(Throwable cause, Metadata trailers) {
         if (trailers == null) return;
@@ -64,7 +92,30 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
                 }
                 return;
             }
+            if (t == t.getCause()) break;  // self-loop guard
         }
+    }
+
+    /**
+     * Common mapping from any caught exception to a {@code FAILED_PRECONDITION}
+     * NotLeaderException trailer (or {@code INTERNAL} otherwise). Used
+     * by every read-side RPC (exists, clusterStatus, rangeScan, patternQuery)
+     * so lease-loss redirect works on read paths, not just writes.
+     */
+    private static io.grpc.StatusRuntimeException mapExceptionForRpc(Throwable e, KVStore kvStore) {
+        if (isWrappedNotLeaderException(e)) {
+            Metadata trailers = new Metadata();
+            maybeAttachLeaderHint(e, trailers);
+            String leaderId = kvStore.currentLeaderId();
+            String desc = "sticky-read redirected: not leader; currentLeader="
+                + leaderId + "; " + e.getMessage();
+            return io.grpc.Status.FAILED_PRECONDITION
+                .withDescription(desc)
+                .asRuntimeException(trailers);
+        }
+        return io.grpc.Status.INTERNAL
+            .withDescription(e.getMessage() == null ? e.getClass().getName() : e.getMessage())
+            .asRuntimeException();
     }
 
     // ----- Phase-1 RPCs -----
@@ -79,10 +130,9 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
             );
             responseObserver.onCompleted();
         } catch (Exception e) {
-            // Lease-loss errors carry a leader hint as a trailer so the
-            // client can redirect. Other errors map to a generic failure.
-            if (e instanceof com.polyglotdb.core.StorageException
-                    && e.getCause() instanceof com.polyglotdb.hybrid.NotLeaderException) {
+            // Lease-loss: walk the cause chain (depth-N matching the helper below)
+            // rather than depth-1 only — wrappers / interposers must not lose the hint.
+            if (isWrappedNotLeaderException(e)) {
                 Metadata trailers = new Metadata();
                 maybeAttachLeaderHint(e, trailers);
                 responseObserver.onError(
@@ -169,7 +219,10 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
             );
             responseObserver.onCompleted();
         } catch (Exception e) {
-            if (e.getCause() instanceof com.polyglotdb.hybrid.NotLeaderException) {
+            // Walk the cause chain (not just depth-1) — the put path uses
+            // the same helper to avoid losing the leader hint when the
+            // exception is wrapped (e.g. by an executor or future unwrap).
+            if (isWrappedNotLeaderException(e)) {
                 Metadata trailers = new Metadata();
                 maybeAttachLeaderHint(e, trailers);
                 responseObserver.onError(
@@ -202,11 +255,7 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
             );
             responseObserver.onCompleted();
         } catch (Exception e) {
-            responseObserver.onError(
-                io.grpc.Status.INTERNAL
-                    .withDescription(e.getMessage())
-                    .asRuntimeException()
-            );
+            responseObserver.onError(mapExceptionForRpc(e, kvStore));
         }
     }
 
@@ -222,11 +271,7 @@ public class KVStoreServiceImpl extends KVStoreGrpc.KVStoreImplBase {
             responseObserver.onNext(kvStore.clusterStatus());
             responseObserver.onCompleted();
         } catch (Exception e) {
-            responseObserver.onError(
-                io.grpc.Status.INTERNAL
-                    .withDescription(e.getMessage())
-                    .asRuntimeException()
-            );
+            responseObserver.onError(mapExceptionForRpc(e, kvStore));
         }
     }
 

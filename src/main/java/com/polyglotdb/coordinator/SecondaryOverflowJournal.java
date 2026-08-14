@@ -28,7 +28,7 @@ import java.util.function.Consumer;
  *
  * <p>File format:
  * <pre>
- * MAGIC (4 bytes)   = 0xSECJRNL
+ * MAGIC (4 bytes)   = 0xSECJRN
  * VERSION (4 bytes) = 1
  * COUNT  (4 bytes) = number of valid entries
  * then COUNT entries each:
@@ -43,11 +43,11 @@ import java.util.function.Consumer;
  *   VALUE      (VAL_LEN bytes)
  * </pre>
  */
-public class SecondaryOverflowJournal {
+public class SecondaryOverflowJournal implements AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(SecondaryOverflowJournal.class);
 
-    private static final int MAGIC = Integer.parseUnsignedInt("SECJRNL", 36);
+    private static final int MAGIC = Integer.parseUnsignedInt("SECJRN", 36);
     private static final int VERSION = 1;
     private static final int HEADER_SIZE = 12; // MAGIC + VERSION + COUNT
     private static final long DEFAULT_MAX_BYTES = 8 * 1024 * 1024; // 8 MB
@@ -64,12 +64,51 @@ public class SecondaryOverflowJournal {
     public SecondaryOverflowJournal(Path dir, long maxBytes) throws IOException {
         this.path = dir.resolve("secondary-overflow.journal");
         this.maxBytes = maxBytes;
-        this.file = new RandomAccessFile(path.toFile(), "rw");
-        if (file.length() == 0) {
-            writeHeader(0);
-        } else {
-            this.count = readHeader();
+        // Phase-3 audit fix: open the RandomAccessFile in a local so a
+        // throw from writeHeader/readHeader does not leak the native
+        // file handle (the previous code set `this.file` and let the
+        // exception propagate, leaving the FD open).
+        RandomAccessFile raf = new RandomAccessFile(path.toFile(), "rw");
+        int initialCount;
+        try {
+            if (raf.length() == 0) {
+                raf.seek(0);
+                raf.writeInt(MAGIC);
+                raf.writeInt(VERSION);
+                raf.writeInt(0);
+                initialCount = 0;
+            } else {
+                raf.seek(0);
+                int magic = raf.readInt();
+                if (magic != MAGIC) {
+                    logger.warn("SecondaryOverflowJournal {} has unknown magic {}. Resetting.",
+                            path, Integer.toHexString(magic));
+                    raf.seek(0);
+                    raf.writeInt(MAGIC);
+                    raf.writeInt(VERSION);
+                    raf.writeInt(0);
+                    initialCount = 0;
+                } else {
+                    int ver = raf.readInt();
+                    if (ver != VERSION) {
+                        logger.warn("SecondaryOverflowJournal {} version {} unsupported. Resetting.",
+                                path, ver);
+                        raf.seek(0);
+                        raf.writeInt(MAGIC);
+                        raf.writeInt(VERSION);
+                        raf.writeInt(0);
+                        initialCount = 0;
+                    } else {
+                        initialCount = raf.readInt();
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            try { raf.close(); } catch (IOException ignored) { }
+            throw e;
         }
+        this.file = raf;
+        this.count = initialCount;
     }
 
     private void writeHeader(int count) throws IOException {
@@ -120,9 +159,15 @@ public class SecondaryOverflowJournal {
     }
 
     private int estimateEntrySize(WALEntry entry) {
+        int srcLen = entry.sourceNodeId().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        // BUG-N4 FIX: include srcLen bytes in the size estimate.
+        // The previous estimate omitted the srcBytes payload, causing the
+        // capacity guard to undercount entry sizes and allow the file to
+        // grow beyond maxBytes before triggering dropOldestHalf.
         return 8 + 4 + 4 + 4 + 8 + 8 + 4
             + entry.key().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-            + entry.value().length;
+            + entry.value().length
+            + srcLen;
     }
 
     private void writeEntry(WALEntry entry) throws IOException {
@@ -139,6 +184,11 @@ public class SecondaryOverflowJournal {
         file.writeInt(srcBytes.length);
         file.write(keyBytes);
         file.write(valBytes);
+        // BUG-N4 FIX: srcBytes content was never written to disk.
+        // readEntry() called file.readFully(srcBytes) expecting these bytes
+        // but would instead consume the next entry's bytes, corrupting
+        // sourceNodeId for every overflow entry deserialized after a restart.
+        file.write(srcBytes);
     }
 
     private WALEntry readEntry() throws IOException {

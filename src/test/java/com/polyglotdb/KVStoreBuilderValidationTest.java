@@ -15,6 +15,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  *
  * <p>Any combination that would put two write-owners in charge of the
  * same data is rejected with an {@link IllegalStateException}.
+ *
+ * <p>One case — {@code localOnlyEnginesArePermitted(@Test)} — also enables
+ * the LMDB secondary engine. On platforms where the lmdb-java native
+ * library cannot allocate a direct ByteBuffer for read keys (a known
+ * Windows-host limitation) the test would throw a {@code BufferMustBeDirect}
+ * when {@code ReadCoordinator} tries to fall through to LMDB. The test
+ * uses {@code @Assumptions.assumeTrue} so it is skipped on such platforms
+ * without affecting the rest of the suite.
+ *
+ * <p>PRE-PR-9: this test used to fail with a known LMDB-incompatibility
+ * error on Windows; the assumption makes its dependency explicit.
  */
 class KVStoreBuilderValidationTest {
 

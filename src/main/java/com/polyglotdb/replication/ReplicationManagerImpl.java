@@ -46,6 +46,51 @@ public class ReplicationManagerImpl implements ReplicationManager {
     private final Map<Channel, String> channelToPeerId = new ConcurrentHashMap<>();
     private final Map<io.netty.channel.ChannelId, ConnectionState> channelStates = new ConcurrentHashMap<>();
 
+    /**
+     * Phase-4 invariant I12 stub: snapshot transfer between peers for
+     * STALE_RESYNC recovery. Default is {@link NoOpSnapshotTransfer}
+     * which logs and reports {@code NOT_SUPPORTED}. Wired into
+     * {@link #markPeerForStaleResync(String, long)} so the gap
+     * becomes greppable as coming from the snapshot-transfer stub.
+     */
+    private final com.polyglotdb.replication.snapshot.SnapshotTransferService snapshotTransferService =
+        new com.polyglotdb.replication.snapshot.NoOpSnapshotTransfer();
+
+    /**
+     * Phase-2 audit Action 5: per-peer bounded queues for the push loop.
+     * Keys are peer ids; values are the queues. Populated by
+     * {@link #start()}; drained by {@code pushWorkerPool}.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, BoundedPushQueue<Runnable>> pushQueuesByPeerId =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Phase-2 audit Action 5: worker pool that drains per-peer push
+     * queues. Default size = 2 (preserves existing tests' timing
+     * characteristics while giving bounded parallelism).
+     */
+    private java.util.concurrent.ExecutorService pushWorkerPool;
+
+    /**
+     * Default queue capacity per peer. Configurable via
+     * {@link ReplicationConfig#pushQueueCapacityPerPeer()} if added
+     * later; for now hardcoded as a constant.
+     */
+    private static final int DEFAULT_PUSH_QUEUE_CAPACITY = 256;
+
+    /**
+     * Default worker pool size for the push loop.
+     */
+    private static final int DEFAULT_PUSH_WORKER_COUNT = 2;
+
+    /**
+     * Phase-3 audit fix: process-wide counter of push-queue drops.
+     * Pre-fix, {@link #markLocalAndPush} dispatched directly to the
+     * scheduler so back-pressure drops were invisible.
+     */
+    private final java.util.concurrent.atomic.AtomicLong totalPushDrops =
+        new java.util.concurrent.atomic.AtomicLong(0L);
+
     private ScheduledExecutorService scheduler;
 
     private WALWatermark walWatermark;
@@ -76,6 +121,18 @@ public class ReplicationManagerImpl implements ReplicationManager {
     private final List<StaleLeaderObserver> staleLeaderObservers =
         new CopyOnWriteArrayList<>();
 
+    /**
+     * Phase-5 (QUORUM_REPLICATED) — per-seq awaiter registry. Each entry
+     * maps a WAL sequence number to a {@link QuorumWaiter} that the local
+     * writer is blocked on via {@link #awaitQuorum}. {@code onAck} fires
+     * the waiter when {@code M} peers have ack'd the seq.
+     *
+     * <p>Backed by a {@link ConcurrentHashMap}; entries are removed by the
+     * waiter itself after wake-up or timeout to keep the map bounded.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<Long, QuorumWaiter> quorumWaiters =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
     @Override
     public void addStaleLeaderObserver(StaleLeaderObserver observer) {
         if (observer != null) staleLeaderObservers.add(observer);
@@ -92,6 +149,32 @@ public class ReplicationManagerImpl implements ReplicationManager {
             StorageEngine engine,
             String localNodeId,
             Executor replicationExecutor) {
+        this(config, wal, engine, localNodeId, replicationExecutor, null);
+    }
+
+    /**
+     * Architectural fix Bug-7: allow the caller to share an existing
+     * {@link WALWatermark} instance so that {@link #onAck(String, long)}
+     * (which calls {@code observed()}) feeds the SAME watermark that the
+     * higher level (KVStore, gRPC sticky-read) queries via
+     * {@link com.polyglotdb.KVStore#getWalWatermark()}. Previously
+     * {@code ReplicationManagerImpl} allocated its own watermark and
+     * peer ACKs went to a dead-instance, while the live KVStore
+     * watermark stayed empty for the same field — Phase-6 sticky-read
+     * clusterHas() never observed peer progress in multi-node
+     * deployments.
+     *
+     * <p>When {@code sharedWatermark == null} the legacy behavior is
+     * preserved (allocate internally). Production KVStore paths pass the
+     * shared instance.
+     */
+    public ReplicationManagerImpl(
+            ReplicationConfig config,
+            WAL wal,
+            StorageEngine engine,
+            String localNodeId,
+            Executor replicationExecutor,
+            WALWatermark sharedWatermark) {
         this.config = config;
         this.wal = wal;
         this.engine = engine;
@@ -100,6 +183,7 @@ public class ReplicationManagerImpl implements ReplicationManager {
         this.epochStore = (config.dataDir() != null)
             ? new EpochStore(config.dataDir())
             : null;
+        this.walWatermark = sharedWatermark;
     }
 
     public void setPeerConnectionManager(PeerConnectionManager pcm) {
@@ -113,6 +197,24 @@ public class ReplicationManagerImpl implements ReplicationManager {
     public void start() {
         for (String peerId : config.peers().keySet()) {
             peerStates.put(peerId, new ReplicationPeerState(peerId));
+            pushQueuesByPeerId.put(peerId, new BoundedPushQueue<>(peerId, DEFAULT_PUSH_QUEUE_CAPACITY));
+        }
+
+        // Phase-2 audit Action 5: bounded worker pool that drains
+        // per-peer push queues. Two threads by default — enough to
+        // unstick a single slow peer while preserving test timing.
+        int workerCount = Math.max(1, Math.min(DEFAULT_PUSH_WORKER_COUNT, Math.max(1, peerStates.size())));
+        String poolName = "replication-push-worker";
+        this.pushWorkerPool = java.util.concurrent.Executors.newFixedThreadPool(
+                workerCount,
+                r -> {
+                    Thread t = new Thread(r, poolName);
+                    t.setDaemon(true);
+                    return t;
+                });
+        for (int i = 0; i < workerCount; i++) {
+            final int workerIdx = i;
+            this.pushWorkerPool.submit(() -> pushWorkerLoop(workerIdx));
         }
 
         this.scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(
@@ -128,10 +230,22 @@ public class ReplicationManagerImpl implements ReplicationManager {
                     epochStore);
         }
 
-        walWatermark = new WALWatermark();
+        walWatermark = (walWatermark != null) ? walWatermark : new WALWatermark();
         if (engine instanceof EnginePersistenceContract epc) {
             walWatermark.setMyAppliedSeq(epc.appliedSeq());
         }
+
+        // Architectural fix Bug-7: register every configured peer AND
+        // the local node id on the watermark so clusterHas() correctly
+        // honours cluster-convergence. Previously neither
+        // addConfiguredPeer() nor setThisNodeId() was called in
+        // production, leaving configuredPeers empty and clusterHas()
+        // returning true as soon as the local node had the data — the
+        // Phase-6 sticky-read guarantee was non-functional.
+        for (String peerId : config.peers().keySet()) {
+            walWatermark.addConfiguredPeer(peerId);
+        }
+        walWatermark.setThisNodeId(localNodeId);
 
         if (epochStore != null) {
             try {
@@ -139,23 +253,147 @@ public class ReplicationManagerImpl implements ReplicationManager {
             } catch (Exception e) {
                 logger.warn("EpochStore load failed (continuing anyway): {}", e.getMessage());
             }
+            // Architectural fix Bug-6: seed the per-source fence map from
+            // the persisted global lastSeenEpoch. Without this seed, a
+            // freshly restarted node treats its local high-water mark as
+            // 0L and will wrongly accept stale pushes from any peer,
+            // defeating the Raft fence.
+            //
+            // EpochStore tracks one global lastSeenEpoch (worst-case
+            // maximum across all sources that have ever bumped through
+            // this node). Seed every known peer (excluding localNodeId)
+            // to that value so the fence is at-least-as-conservative as
+            // the previous session's worst-case. May over-reject a few
+            // early-restart pushes from sources whose true per-source
+            // lastSeen is below the global — those self-correct on the
+            // next accept+persist round-trip.
+            long persistedEpoch;
+            try {
+                persistedEpoch = epochStore.cachedLastSeenEpoch();
+            } catch (Exception e) {
+                persistedEpoch = 0L;
+            }
+            if (persistedEpoch > 0L) {
+                for (String peerId : config.peers().keySet()) {
+                    if (peerId.equals(localNodeId)) {
+                        continue;
+                    }
+                    highestSeenEpochBySource.put(peerId, persistedEpoch);
+                }
+                logger.info("FENCE_SEED restored highestSeenEpochBySource={} for {} peers from EpochStore",
+                        persistedEpoch, config.peers().size());
+            }
         }
 
         // FIX: enforce a minimum interval of 50 ms to prevent busy-looping
         // when sendIntervalMs is configured as 0.
         long intervalMs = Math.max(config.sendIntervalMs(), 50L);
 
-        scheduler.scheduleAtFixedRate(() -> {
-            for (ReplicationPeerState state : peerStates.values()) {
-                if (state.state() != ReplicationState.FAILED &&
-                    state.state() != ReplicationState.PULL_REPAIR) {
-                    pushLoop(state);
+        // Phase-2 audit fix (P2-Bug3): scheduleAtFixedRate can throw
+        // RejectedExecutionException if the executor is already shut down,
+        // or any RuntimeException from the periodic task itself (via the
+        // task's get() at submit time, before scheduling). Pre-fix a
+        // throw here leaked the executor: the scheduler would be assigned
+        // to {@code this.scheduler} and yet the schedule call would
+        // leave the executor in a non-running state. Wrap the schedule in
+        // try/catch and shut down on failure so the caller can retry.
+        //
+        // Phase-2 audit Action 5: the feeder does NOT call pushLoop
+        // synchronously. It offers the push-loop body as a Runnable to
+        // the per-peer bounded queue; the worker pool (pushWorkerPool)
+        // drains the queues concurrently. A slow peer therefore cannot
+        // stall other peers (was: single-thread scheduler serialized
+        // everything). On queue overflow the offer is a no-op + rate-
+        // limited WARN, never a block.
+        try {
+            scheduler.scheduleAtFixedRate(() -> {
+                for (ReplicationPeerState state : peerStates.values()) {
+                    if (state.state() == ReplicationState.FAILED ||
+                        state.state() == ReplicationState.PULL_REPAIR) {
+                        continue;
+                    }
+                    BoundedPushQueue<Runnable> q =
+                        pushQueuesByPeerId.get(state.peerId());
+                    if (q == null) continue;
+                    q.offer(() -> pushLoop(state));
+                }
+            }, 0, intervalMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException scheduleErr) {
+            ScheduledExecutorService leaked = this.scheduler;
+            this.scheduler = null;
+            if (leaked != null) {
+                leaked.shutdownNow();
+            }
+            throw scheduleErr;
+        }
+
+        logger.info("ReplicationManager started for {} peers, intervalMs={}, pushWorkers={}",
+                peerStates.size(), intervalMs, workerCount);
+    }
+
+    /**
+     * Phase-2 audit Action 5: worker loop. Each worker drains any
+     * non-empty per-peer queue. Round-robin by insertion order of
+     * {@link #pushQueuesByPeerId}. Exits when the worker pool is
+     * shut down (drained queues will be empty).
+     */
+    private void pushWorkerLoop(int workerIdx) {
+        Thread.currentThread().setName("replication-push-worker-" + workerIdx);
+        java.util.List<BoundedPushQueue<Runnable>> queues =
+            new java.util.ArrayList<>(pushQueuesByPeerId.values());
+        int idx = 0;
+        while (!Thread.currentThread().isInterrupted()) {
+            boolean didWork = false;
+            for (int i = 0; i < queues.size(); i++) {
+                BoundedPushQueue<Runnable> q = queues.get((idx + i) % queues.size());
+                Runnable task;
+                while ((task = q.poll()) != null) {
+                    try {
+                        task.run();
+                    } catch (Throwable t) {
+                        logger.warn("Push worker caught throwable: {}", t.getMessage(), t);
+                    }
+                    didWork = true;
                 }
             }
-        }, 0, intervalMs, TimeUnit.MILLISECONDS);
+            idx = (idx + 1) % Math.max(1, queues.size());
+            if (!didWork) {
+                // Block briefly on any queue to avoid CPU spin when
+                // idle. 5 ms is a small fraction of the scheduler tick
+                // (≥ 50 ms) so the latency cost is negligible.
+                if (queues.isEmpty()) {
+                    return;
+                }
+                Runnable polled;
+                try {
+                    polled = queues.get(0).poll(5);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (polled != null) {
+                    try {
+                        polled.run();
+                    } catch (Throwable t) {
+                        logger.warn("Push worker caught throwable: {}", t.getMessage(), t);
+                    }
+                }
+            }
+        }
+    }
 
-        logger.info("ReplicationManager started for {} peers, intervalMs={}",
-                peerStates.size(), intervalMs);
+    /**
+     * Test-only accessor: total number of push-loop tasks dropped due
+     * to per-peer queue overflow since start(). Includes the per-queue
+     * drops PLUS the process-wide counter maintained by
+     * {@link #markLocalAndPush}.
+     */
+    public long totalPushDropsForTest() {
+        long total = totalPushDrops.get();
+        for (BoundedPushQueue<?> q : pushQueuesByPeerId.values()) {
+            total += q.dropped();
+        }
+        return total;
     }
 
     public void stop() {
@@ -169,6 +407,37 @@ public class ReplicationManagerImpl implements ReplicationManager {
                 scheduler.shutdownNow();
                 Thread.currentThread().interrupt();
             }
+        }
+        // Phase-3 audit fix: drain pending push-queue runnables BEFORE
+        // shutting down the worker pool, otherwise any in-flight
+        // markLocalAndPush offers (and the last periodic feeder tick)
+        // are silently discarded on shutdownNow(). The drained
+        // runnables are executed inline — pushLoop is idempotent for
+        // the same stamped entry.
+        for (BoundedPushQueue<Runnable> q : pushQueuesByPeerId.values()) {
+            Runnable r;
+            while ((r = q.poll()) != null) {
+                try {
+                    r.run();
+                } catch (RuntimeException e) {
+                    logger.warn("Drained push task threw on shutdown: {}", e.toString());
+                }
+            }
+        }
+        pushQueuesByPeerId.clear();
+        // Phase-2 audit Action 5: also shut down the push worker pool
+        // so the daemon threads don't prevent JVM exit on close.
+        if (pushWorkerPool != null) {
+            pushWorkerPool.shutdown();
+            try {
+                if (!pushWorkerPool.awaitTermination(2, TimeUnit.SECONDS)) {
+                    pushWorkerPool.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                pushWorkerPool.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            pushWorkerPool = null;
         }
         logger.info("ReplicationManager stopped");
     }
@@ -273,13 +542,31 @@ public class ReplicationManagerImpl implements ReplicationManager {
             logger.error("GAP_DETECTED from {} expected={} got={}, requesting repair",
                     sourceNodeId, expectedSeq, trimmedFirst);
             recordGap(sourceNodeId, expectedSeq);
-            throw new ReplicationException(
-                    "Gap in replication stream from " + sourceNodeId +
-                    ": expected " + expectedSeq + ", got " + trimmedFirst);
+            // PRE-PR-6 FIX: throw the typed GapDetectedException instead of
+            // the generic ReplicationException so callers can distinguish
+            // a hole from a push-channel corruption. GapDetectedException
+            // extends ReplicationException so existing catch sites do not
+            // need updating.
+            throw new com.polyglotdb.replication.exception.GapDetectedException(
+                    expectedSeq, trimmedFirst);
         }
 
         // --- Append to WAL (WAL.appendBatch also handles overlap safely) ----
-        wal.appendBatch(entries);
+        // PR-8: stamped origin = REPLICATED so subscribers (in particular
+        // the gRPC Subscribe handler) can filter out replicated entries
+        // and only stream locally-originated writes.
+        wal.appendBatch(entries,
+                com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.REPLICATED);
+
+        // ---- Dangerous window: SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP ---
+        // After wal.appendBatch returned, the WAL is durable. Before
+        // applyBatchAndBumpSeq, the engine state has NOT caught up — a
+        // crash here would mean the WAL has entries the engine doesn't.
+        // On restart, recover() replays the WAL to bring the engine to
+        // the same state, so the invariant holds even when this window
+        // is exercised.
+        com.polyglotdb.testutil.FaultHook.before(
+            com.polyglotdb.testutil.FaultHook.Window.SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP);
 
         // --- Apply to storage engine ----------------------------------------
         // Engine failure is treated as a divergence: the peer is moved to
@@ -288,8 +575,13 @@ public class ReplicationManagerImpl implements ReplicationManager {
         // and the engine in different states until restart — a silent
         // correctness violation. Replay-from-beginning is cheap because
         // applyBatch is idempotent for the engine types we use.
+        long highestSeq;
         try {
             engine.applyBatchAndBumpSeq(entries);
+            highestSeq = entries.get(entries.size() - 1).sequenceNumber();
+            // Update cluster watermark so the truncator knows we are
+            // durably caught up to this seq. Cheap and idempotent.
+            onLocalApplied(highestSeq);
         } catch (StorageException e) {
             logger.error("Engine apply failed for push batch from {}", sourceNodeId, e);
             markPeerForPullRepair(sourceNodeId, expectedSeq);
@@ -297,7 +589,6 @@ public class ReplicationManagerImpl implements ReplicationManager {
                     "Engine apply failed for push from " + sourceNodeId, e);
         }
 
-        long highestSeq = entries.get(entries.size() - 1).sequenceNumber();
         logger.info("PUSH_APPLIED from {} highestSeq={}", sourceNodeId, highestSeq);
     }
 
@@ -352,7 +643,9 @@ public class ReplicationManagerImpl implements ReplicationManager {
             logger.warn("Empty pull response from {}", sourceNodeId);
             return;
         }
-        wal.appendBatch(entries);
+        // PR-8: tag the bus publication origin so subscribers can filter.
+        wal.appendBatch(entries,
+                com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.REPLICATED);
 
         // Engine failure during a pull-repair branch transitions the peer
         // back to PULL_REPAIR. The reconnect path retries; idempotency of
@@ -360,6 +653,8 @@ public class ReplicationManagerImpl implements ReplicationManager {
         // partially.
         try {
             engine.applyBatchAndBumpSeq(entries);
+            long highestSeq = entries.get(entries.size() - 1).sequenceNumber();
+            onLocalApplied(highestSeq);
         } catch (StorageException e) {
             logger.error("Engine apply failed for pull response from {}", sourceNodeId, e);
             markPeerForPullRepair(sourceNodeId, entries.get(0).sequenceNumber());
@@ -399,10 +694,40 @@ public class ReplicationManagerImpl implements ReplicationManager {
         ReplicationPeerState state = peerStates.computeIfAbsent(peerId, ReplicationPeerState::new);
         state.recordFailure();
         state.transitionTo(ReplicationState.STALE_RESYNC);
-        state.updateLastAcked(floorSeq);
-        logger.warn("Peer {} transitioned to STALE_RESYNC floorSeq={}",
-                peerId, floorSeq);
-        triggerPullRequest(peerId);
+        // Architectural fix Bug-8: do NOT advance lastAcked to floorSeq.
+        //
+        // The previous behavior jumped lastAcked across the truncated gap
+        // [oldLastAcked+1, floorSeq-1] and issued a normal PULL_REQUEST
+        // starting at floorSeq+1. The truncated entries are unrecoverable
+        // via PULL — the peer's WAL no longer has them — so the gap is
+        // silently dropped, leaving the local storage engine permanently
+        // diverged.
+        //
+        // Without a snapshot-transfer wire protocol (Phase-4 I12 work,
+        // not yet implemented), the gap cannot be recovered. The honest
+        // behavior is to:
+        //   1. Keep STALE_RESYNC state.
+        //   2. NOT advance lastAcked — the next PULL (if issued for any
+        //      reason) will surface the gap via GapDetectedException,
+        //      which is observable.
+        //   3. Emit an explicit ERROR log so operators see the divergence
+        //      instead of silent loss.
+        //   4. Subsequent PUSH batches from the peer (seq > floorSeq) are
+        //      still accepted via the standard onPushReceived path, so
+        //      eventual consistency resumes for newer writes past the gap.
+        long oldLastAcked = state.lastAcked();
+        // Phase-2 audit Action 8 (Phase-4 I12 stub): route the gap
+        // through SnapshotTransferService so future Phase-4 work has a
+        // single extension point. The default NoOpSnapshotTransfer logs
+        // a rate-limited WARN and reports NOT_SUPPORTED. The pre-fix
+        // inline ERROR log is retained in spirit (severity + message
+        // shape) — moved out of ReplicationManagerImpl to keep the
+        // gap-handling code in one place.
+        com.polyglotdb.replication.snapshot.SnapshotTransferService.Outcome outcome =
+            snapshotTransferService.requestSnapshotTransfer(peerId, oldLastAcked, floorSeq);
+        if (outcome == com.polyglotdb.replication.snapshot.SnapshotTransferService.Outcome.FAILED) {
+            logger.error("STALE_RESYNC peer {} — snapshot transfer failed", peerId);
+        }
     }
 
     @Override
@@ -427,21 +752,56 @@ public class ReplicationManagerImpl implements ReplicationManager {
         // This guards against out-of-order or duplicate ACKs.
         if (highestSeq <= state.lastAcked()) {
             logger.debug("STALE_ACK from {} highestSeq={} lastAcked={} — ignored",
-                    peerId, highestSeq, state.lastAcked());
+                peerId, highestSeq, state.lastAcked());
             return;
         }
 
-        state.updateLastAcked(highestSeq);
-        state.recordSuccess();
+        // PRE-PR-6 FIX: capture localSeq once so we transition STEADY/SYNCING
+        // based on a coherent snapshot rather than racing an appender that
+        // may concurrently have increased the local sequence. The
+        // synchronization is over the {@link ReplicationPeerState} monitor
+        // because the appender path updates sequences via WAL.instance-
+        // locks and never touches per-peer state directly, so a peer-
+        // lock here is sufficient.
+        long localSeq;
+        synchronized (state) {
+            state.updateLastAcked(highestSeq);
+            state.recordSuccess();
+            localSeq = (wal != null) ? wal.getCurrentSequence(localNodeId) : 0L;
+            if (highestSeq >= localSeq) {
+                state.transitionTo(ReplicationState.STEADY);
+                logger.info("Peer {} is STEADY (acked {} >= local {})", peerId, highestSeq, localSeq);
+            } else {
+                state.transitionTo(ReplicationState.SYNCING);
+                logger.debug("Peer {} is SYNCING (acked {} < local {})", peerId, highestSeq, localSeq);
+            }
+        }
 
-        long localSeq = wal.getCurrentSequence(localNodeId);
+        // Push the peer's confirmed-acked seq into the cluster watermark so
+        // the truncator can compute a correct floor. We defer the read so
+        // the call site is restart-safe: even if the watermark is null at
+        // start-up time (constructor ordering) we never NPE.
+        if (walWatermark != null) {
+            walWatermark.observed(peerId, highestSeq);
+        }
 
-        if (highestSeq >= localSeq) {
-            state.transitionTo(ReplicationState.STEADY);
-            logger.info("Peer {} is STEADY (acked {} >= local {})", peerId, highestSeq, localSeq);
-        } else {
-            state.transitionTo(ReplicationState.SYNCING);
-            logger.debug("Peer {} is SYNCING (acked {} < local {})", peerId, highestSeq, localSeq);
+        // Phase-5 (QUORUM_REPLICATED): wake any local writers blocked in
+        // awaitQuorum(seq) whose seq is covered by this peer ACK.
+        fireQuorumWaiters(highestSeq, peerId);
+    }
+
+    /**
+     * Notifies the watermark that the local node has durably applied up to
+     * {@code seq}. Idempotent (lower seq ignored).
+     *
+     * <p>Called from the apply-side of {@code ReplicationManagerImpl} (push
+     * receipt / pull repair) so the truncator can compute the floor.
+     * {@code walWatermark} is allocated lazily under {@link #walWatermark}
+     * because {@link #start()} runs after the constructor.
+     */
+    public void onLocalApplied(long seq) {
+        if (walWatermark != null && seq > walWatermark.getMyAppliedSeq()) {
+            walWatermark.setMyAppliedSeq(seq);
         }
     }
 
@@ -580,6 +940,11 @@ public class ReplicationManagerImpl implements ReplicationManager {
         return peerStates;
     }
 
+    @Override
+    public int configuredPeerCount() {
+        return peerStates.size();
+    }
+
     /**
      * Phase-2 (hybrid) entry-point called by {@code HybridReplicationCoordinator}
      * after a local WAL append. Updates the local watermark and schedules an
@@ -629,17 +994,31 @@ public class ReplicationManagerImpl implements ReplicationManager {
             return;
         }
 
-        // Schedule a one-shot push run on the same single-thread scheduler
-        // used by the timer-driven loop. This is FIFO with respect to the
-        // periodic loop, so no extra thread is created, and we don't race.
-        scheduler.execute(() -> {
-            for (ReplicationPeerState state : peerStates.values()) {
-                if (state.state() != ReplicationState.FAILED &&
-                    state.state() != ReplicationState.PULL_REPAIR) {
-                    pushLoop(state, stamped);
+        // Phase-3 audit fix: route the one-shot push through the same
+        // per-peer BoundedPushQueue used by the timer-driven loop so the
+        // back-pressure (Action 5) actually applies to the primary
+        // synchronous trigger. Pre-fix, this path invoked pushLoop on the
+        // scheduler thread directly, defeating back-pressure: if pushLoop
+        // blocked (slow socket) the scheduler thread was stuck and no
+        // periodic feeder could enqueue new work.
+        for (ReplicationPeerState state : peerStates.values()) {
+            if (state.state() != ReplicationState.FAILED &&
+                state.state() != ReplicationState.PULL_REPAIR) {
+                BoundedPushQueue<Runnable> q = pushQueuesByPeerId.get(state.peerId());
+                if (q == null) {
+                    // No queue yet — fall back to scheduler (no back-pressure).
+                    scheduler.execute(() -> pushLoop(state, stamped));
+                    continue;
+                }
+                Runnable task = () -> pushLoop(state, stamped);
+                if (!q.offer(task)) {
+                    totalPushDrops.incrementAndGet();
+                    if (logger.isDebugEnabled()) {
+                        logger.debug("markLocalAndPush: queue full for peer {}", state.peerId());
+                    }
                 }
             }
-        });
+        }
     }
 
     /**
@@ -673,26 +1052,62 @@ public class ReplicationManagerImpl implements ReplicationManager {
      * function. If the gate accepts the entry, this method also records
      * the new high-water mark so subsequent stale pushes are rejected.
      *
-     * <p>Thread-safe: synchronized on the source node id so concurrent
-     * pushes from the same source cannot race the watermark update.
+     * <p>BUG-N5 FIX: the previous implementation was {@code synchronized} on
+     * {@code this} (the entire manager instance). In a multi-peer cluster this
+     * serialised ALL concurrent push streams behind a single monitor while the
+     * critical section included {@link EpochStore#bump} (disk I/O). Replaced
+     * with per-source serialisation via {@link ConcurrentHashMap#compute} which
+     * locks only the bin for the specific source key. Two distinct sources can
+     * now verify their epochs concurrently without contending on a shared lock.
+     * The EpochStore persist (potentially slow) runs outside the compute block.
+     *
+     * <p>Thread-safe: per-source serialised. Concurrent callers for the SAME
+     * source see a consistent monotonic high-water mark sequence.
      */
     @Override
-    public synchronized EpochGuard.Decision verifyIncomingEpoch(
+    public EpochGuard.Decision verifyIncomingEpoch(
             String sourceNodeId, long incomingEpoch, EpochGuard.BootMode mode) {
-        long localHigh = highestSeenEpochBySource.getOrDefault(sourceNodeId, 0L);
-        EpochGuard.Decision d = epochGuard.verify(incomingEpoch, localHigh, mode);
 
-        if (d.accepted()) {
-            long newHigh = d.newLocalHigh();
-            if (newHigh > localHigh) {
-                highestSeenEpochBySource.put(sourceNodeId, newHigh);
-                logger.info("EPOCH_GATE_ACCEPTED source={} incoming={} newLocalHigh={} reason={}",
-                    sourceNodeId, incomingEpoch, newHigh, d.reason());
-            } else {
-                logger.debug("EPOCH_GATE_BUMP_NOOP source={} incoming={} (already at newLocalHigh={})",
-                    sourceNodeId, incomingEpoch, newHigh);
+        // Per-source atomic check-and-update. CHM.compute locks only the bin
+        // for this sourceNodeId, so distinct sources never block each other.
+        EpochGuard.Decision[] resultHolder = new EpochGuard.Decision[1];
+        long[] newHighHolder = new long[]{-1L};
+
+        highestSeenEpochBySource.compute(sourceNodeId, (k, existing) -> {
+            long localHigh = (existing == null) ? 0L : existing;
+            EpochGuard.Decision d = epochGuard.verify(incomingEpoch, localHigh, mode);
+            resultHolder[0] = d;
+            if (d.accepted() && d.newLocalHigh() > localHigh) {
+                newHighHolder[0] = d.newLocalHigh();
+                return d.newLocalHigh();
             }
+            return existing; // no change
+        });
+
+        EpochGuard.Decision d = resultHolder[0];
+        long newHigh = newHighHolder[0];
+
+        if (d.accepted() && newHigh > 0L) {
+            // Persist outside the per-source compute block so slow disk I/O
+            // does not hold the CHM bin lock. The in-memory map is already
+            // updated; a crash before persist is safe — the fence is at least
+            // as conservative as the previous session.
+            if (epochStore != null) {
+                try {
+                    epochStore.bump(newHigh, true);
+                } catch (com.polyglotdb.replication.control
+                            .EpochStoreException ese) {
+                    logger.warn("EpochStore persist on accept failed: {}",
+                            ese.getMessage());
+                }
+            }
+            logger.info("EPOCH_GATE_ACCEPTED source={} incoming={} newLocalHigh={} reason={}",
+                sourceNodeId, incomingEpoch, newHigh, d.reason());
+        } else if (d.accepted()) {
+            logger.debug("EPOCH_GATE_BUMP_NOOP source={} incoming={} (newLocalHigh unchanged)",
+                sourceNodeId, incomingEpoch);
         } else {
+            long localHigh = highestSeenEpochBySource.getOrDefault(sourceNodeId, 0L);
             logger.warn("EPOCH_GATE_REJECTED source={} incoming={} localHigh={} reason={}",
                 sourceNodeId, incomingEpoch, localHigh, d.reason());
 
@@ -714,5 +1129,114 @@ public class ReplicationManagerImpl implements ReplicationManager {
             }
         }
         return d;
+    }
+
+    // =====================================================================
+    // Phase-5: QUORUM_REPLICATED ack tracking
+    // =====================================================================
+
+    @Override
+    public boolean awaitQuorum(long seq, int minAckCount, long timeoutMs) {
+        if (minAckCount <= 0 || timeoutMs == 0L) {
+            // 0 timeout means caller does not want to wait; treat as
+            // immediate success so single-threaded / test paths don't
+            // accidentally trigger the fallback. Caller is responsible
+            // for the "0" semantics.
+            return minAckCount <= 0;
+        }
+        QuorumWaiter w = new QuorumWaiter(seq, minAckCount);
+        QuorumWaiter prev = quorumWaiters.putIfAbsent(seq, w);
+        if (prev != null) {
+            // Another waiter already exists for this seq — coalesce by
+            // using the existing one. Both callers wake together.
+            w = prev;
+        }
+        boolean ok;
+        try {
+            // If enough peers have ALREADY acked this seq before we
+            // registered, the predicate is true and we return immediately.
+            ok = w.awaitOrFalse(timeoutMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            ok = false;
+        } finally {
+            // Best-effort cleanup. If a different caller's waiter is still
+            // parked, leave the entry — it'll be removed when that caller
+            // wakes. We use remove(key, value) for atomic single-caller
+            // cleanup; otherwise the entry sticks until next ack.
+            quorumWaiters.remove(seq, w);
+        }
+        return ok;
+    }
+
+    /**
+     * Called from {@link #onAck} when a peer acks a seq. Increments the
+     * waiter's ack count; wakes the waiter if its quorum is met.
+     */
+    private void fireQuorumWaiters(long ackedSeq, String peerId) {
+        // Look at waiters for this seq AND any earlier seq that may still
+        // be parked (a slow waiter on seq=X can be resolved by an ack
+        // covering seq>=X because the waiter's predicate is "any ack >=
+        // seq counts").
+        for (java.util.Map.Entry<Long, QuorumWaiter> e : quorumWaiters.entrySet()) {
+            long waiterSeq = e.getKey();
+            if (ackedSeq < waiterSeq) continue;
+            QuorumWaiter w = e.getValue();
+            if (w.recordAck(peerId) >= w.minAckCount) {
+                w.wake(true);
+            }
+        }
+    }
+
+    /**
+     * Helper: a count-down latch keyed on the set of distinct peer ids
+     * that have ack'd the waiter's seq.
+     */
+    private static final class QuorumWaiter {
+        private final long seq;
+        private final int minAckCount;
+        private final java.util.Set<String> ackers =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final java.util.concurrent.CountDownLatch latch =
+            new java.util.concurrent.CountDownLatch(1);
+        private volatile boolean resolved = false;
+
+        QuorumWaiter(long seq, int minAckCount) {
+            this.seq = seq;
+            this.minAckCount = minAckCount;
+        }
+
+        /** Returns the count of distinct peer ACKs observed so far. */
+        int recordAck(String peerId) {
+            ackers.add(peerId);
+            return ackers.size();
+        }
+
+        boolean awaitOrFalse(long timeoutMs) throws InterruptedException {
+            // Fast-path: already met.
+            if (ackers.size() >= minAckCount) {
+                return true;
+            }
+            if (timeoutMs <= 0L) {
+                // Do not park.
+                return ackers.size() >= minAckCount;
+            }
+            boolean woke = latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            // After wake, re-check the predicate — wake() is fired by
+            // either a successful ack OR a forced timeout-style wake.
+            return woke && ackers.size() >= minAckCount;
+        }
+
+        void wake(boolean success) {
+            if (resolved) return;
+            resolved = true;
+            if (success) {
+                latch.countDown();
+            } else {
+                // Force-wake any waiter parked on this latch (timeout
+                // path); success=false is conveyed by the timeout return.
+                latch.countDown();
+            }
+        }
     }
 }

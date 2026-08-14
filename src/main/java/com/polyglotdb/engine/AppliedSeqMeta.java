@@ -4,10 +4,13 @@ import com.polyglotdb.core.StorageException;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.zip.CRC32;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * Persists the highest confirmed applied sequence number for an engine.
@@ -27,6 +30,21 @@ public final class AppliedSeqMeta {
 
     public static final String FILE_NAME = "applied_seq.meta";
     public static final int VERSION = 1;
+
+    private static final String PREFIX_STRING = "version=1\u0001appliedSeq=";
+    private static final String CRC_PREFIX = "\u0001crc=";
+    private static final byte[] PAYLOAD_PREFIX;
+    private static final byte[] CRC_PREFIX_BYTES;
+    private static final byte[] TAIL_TEMPLATE;
+    private static final int TAIL_LEN;
+
+    static {
+        PAYLOAD_PREFIX = PREFIX_STRING.getBytes(UTF_8);
+        CRC_PREFIX_BYTES = CRC_PREFIX.getBytes(UTF_8);
+        String tailStr = String.format("%08x%n", 0);
+        TAIL_TEMPLATE = tailStr.getBytes(UTF_8);
+        TAIL_LEN = TAIL_TEMPLATE.length;
+    }
 
     private final Path metaFile;
     private final Path tmpFile;
@@ -81,16 +99,21 @@ public final class AppliedSeqMeta {
     }
 
     private static byte[] buildPayload(long seq) {
-        String string = "version=1\u0001appliedSeq=" + seq + "\u0001crc=";
-        byte[] head = string.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] seqBytes = Long.toString(seq).getBytes(UTF_8);
+        byte[] crcPreamble = new byte[PAYLOAD_PREFIX.length + seqBytes.length + CRC_PREFIX_BYTES.length];
+        System.arraycopy(PAYLOAD_PREFIX, 0, crcPreamble, 0, PAYLOAD_PREFIX.length);
+        System.arraycopy(seqBytes, 0, crcPreamble, PAYLOAD_PREFIX.length, seqBytes.length);
+        System.arraycopy(CRC_PREFIX_BYTES, 0, crcPreamble,
+                PAYLOAD_PREFIX.length + seqBytes.length, CRC_PREFIX_BYTES.length);
+
         CRC32 crc = new CRC32();
-        crc.update(head);
+        crc.update(crcPreamble);
         int crcValue = (int) crc.getValue();
-        String tail = String.format("%08x%n", crcValue);
-        byte[] full = new byte[head.length + tail.length()];
-        System.arraycopy(head, 0, full, 0, head.length);
-        System.arraycopy(tail.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                0, full, head.length, tail.length());
+
+        byte[] full = new byte[crcPreamble.length + TAIL_LEN];
+        System.arraycopy(crcPreamble, 0, full, 0, crcPreamble.length);
+        byte[] tail = String.format("%08x%n", crcValue).getBytes(UTF_8);
+        System.arraycopy(tail, 0, full, crcPreamble.length, TAIL_LEN);
         return full;
     }
 

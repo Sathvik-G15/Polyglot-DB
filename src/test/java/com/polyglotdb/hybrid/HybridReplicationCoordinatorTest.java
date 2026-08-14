@@ -133,12 +133,18 @@ class HybridReplicationCoordinatorTest {
     }
 
     @Test
-    void walIndexStampedWithEpoch() throws Exception {
+    void hybridWriteCarriesStampedEpochOnTheDurableWAL() throws Exception {
         coord.executeWrite(OperationType.PUT, "k1", "v1".getBytes());
 
-        var entryOpt = walIndex.get("k1");
-        assertTrue(entryOpt.isPresent());
-        assertEquals(7L, entryOpt.get().leaderEpoch());
+        // The durability-side proof of stamping: after the PR-4 eviction
+        // protocol the WALIndex is empty, so we read from the WAL itself
+        // (which is the authoritative durability boundary the writes path
+        // fsyncs).
+        var entries = wal.readAll();
+        assertEquals(1, entries.size(),
+                "WAL must contain exactly the entry written");
+        assertEquals(7L, entries.get(0).leaderEpoch(),
+                "epoch on the durable WAL entry must match leader.currentEpoch()");
     }
 
     @Test

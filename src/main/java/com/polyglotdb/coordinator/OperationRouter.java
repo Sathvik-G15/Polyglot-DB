@@ -56,19 +56,27 @@ public class OperationRouter {
      * Select the engine to use for reading a key.
      *
      * @param key the key to route, must not be null
-     * @return the selected engine, or null if no suitable engine found
-     *         (caller should fall back to primary)
+     * @return the selected engine, or {@code null} if no engine is healthy
+     *         (caller should fall back to primary regardless of routing)
      */
     public StorageEngine selectForRead(String key) {
         RouteDecision decision = explainReadRouting(key);
-        return selectEngine(decision.selectedEngine());
+        return (decision.selectedEngine() == null)
+                ? null
+                : selectEngine(decision.selectedEngine());
     }
 
     /**
      * Explain why a particular engine was selected for a key.
      *
+     * <p>Returns a sentinel {@link RouteDecision} with {@code selectedEngine
+     * == null} when <i>every</i> configured engine reports itself unhealthy.
+     * The downstream {@code ReadCoordinator} treats {@code null} as "the
+     * router has nothing to offer; go to primary unconditionally".
+     *
      * @param key the key to route
-     * @return the routing decision with engine type and reason
+     * @return the routing decision with engine type and reason; the engine
+     *         may be {@code null} when no engine is healthy (rare)
      */
     public RouteDecision explainReadRouting(String key) {
         if (key.startsWith(PREFIX_HASH)) {
@@ -78,36 +86,42 @@ public class OperationRouter {
             if (lmdbEngine != null && lmdbEngine.isHealthy()) {
                 return new RouteDecision(EngineType.B_TREE, RouteDecision.REASON_PREFIX_HASH + " (fallback)");
             }
-            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_PREFIX_HASH + " (fallback)");
+            if (rocksdbEngine != null && rocksdbEngine.isHealthy()) {
+                return new RouteDecision(EngineType.LSM_TREE,
+                        RouteDecision.REASON_PREFIX_HASH + " (fallback)");
+            }
+            return new RouteDecision(null, RouteDecision.REASON_PREFIX_HASH
+                    + " " + RouteDecision.REASON_NO_ENGINE_HEALTHY);
         }
 
         if (key.startsWith(PREFIX_BTREE)) {
             if (lmdbEngine != null && lmdbEngine.isHealthy()) {
                 return new RouteDecision(EngineType.B_TREE, RouteDecision.REASON_PREFIX_BTREE);
             }
-            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_PREFIX_BTREE + " (fallback)");
+            if (rocksdbEngine != null && rocksdbEngine.isHealthy()) {
+                return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_PREFIX_BTREE + " (fallback)");
+            }
+            return new RouteDecision(null, RouteDecision.REASON_PREFIX_BTREE
+                    + " " + RouteDecision.REASON_NO_ENGINE_HEALTHY);
         }
 
         if (key.startsWith(PREFIX_LSM)) {
-            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_PREFIX_LSM);
+            if (rocksdbEngine != null && rocksdbEngine.isHealthy()) {
+                return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_PREFIX_LSM);
+            }
+            return new RouteDecision(null, RouteDecision.REASON_PREFIX_LSM
+                    + " " + RouteDecision.REASON_NO_ENGINE_HEALTHY);
         }
 
+        // No prefix — workload-based or default.
         WorkloadTracker.WorkloadProfile profile = tracker.getProfile();
-
         if (profile.totalOps() < MIN_OPS_FOR_WORKLOAD_ROUTING) {
-            if (lmdbEngine != null && lmdbEngine.isHealthy()) {
-                return new RouteDecision(EngineType.B_TREE, RouteDecision.REASON_DEFAULT);
-            }
-            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_DEFAULT);
+            return defaultOrSentinel();
         }
 
         WorkloadTracker.EngineStats hashStats = profile.perEngine().get(EngineType.HASH_TABLE);
-
         if (hashStats == null || hashStats.reads() < 100) {
-            if (lmdbEngine != null && lmdbEngine.isHealthy()) {
-                return new RouteDecision(EngineType.B_TREE, RouteDecision.REASON_DEFAULT);
-            }
-            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_DEFAULT);
+            return defaultOrSentinel();
         }
 
         if (hashEngine != null
@@ -117,11 +131,22 @@ public class OperationRouter {
             return new RouteDecision(EngineType.HASH_TABLE, RouteDecision.REASON_WORKLOAD);
         }
 
+        return defaultOrSentinel();
+    }
+
+    /**
+     * Resolve the default-or-sentinel decision tree: prefer LMDB if healthy,
+     * else RocksDB if healthy, else the {@code null}-engine sentinel which
+     * tells the caller to fall through to primary directly.
+     */
+    private RouteDecision defaultOrSentinel() {
         if (lmdbEngine != null && lmdbEngine.isHealthy()) {
             return new RouteDecision(EngineType.B_TREE, RouteDecision.REASON_DEFAULT);
         }
-
-        return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_DEFAULT);
+        if (rocksdbEngine != null && rocksdbEngine.isHealthy()) {
+            return new RouteDecision(EngineType.LSM_TREE, RouteDecision.REASON_DEFAULT);
+        }
+        return new RouteDecision(null, RouteDecision.REASON_NO_ENGINE_HEALTHY);
     }
 
     /**

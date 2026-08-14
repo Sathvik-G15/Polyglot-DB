@@ -49,6 +49,73 @@ public interface EnginePersistenceContract {
     void setAppliedSeq(long seq);
 
     /**
+     * Monotonically advance the in-memory applied-sequence floor to
+     * {@code max(appliedSeq(), seq)}. No I/O, no flush, no sidecar persist —
+     * just an in-memory bump so the WALIndex eviction protocol can rely
+     * on a coherent {@code appliedSeq()} reading.
+     *
+     * <p>This is the per-write barrier in the async-engine-commit model:
+     * the {@link com.polyglotdb.coordinator.WriteCoordinator} calls this on
+     * every put/delete to keep {@link #appliedSeq()} in lockstep with the
+     * WAL frontier, while a separate background committer periodically
+     * durably persists the sidecar via {@link #persistAppliedSeq()}.
+     *
+     * <p>Idempotent: calling with {@code seq <= appliedSeq()} is a no-op.
+     *
+     * @param seq the WAL sequence number of the just-applied write
+     */
+    default void advanceAppliedSeq(long seq) {
+        if (seq > appliedSeq()) {
+            setAppliedSeq(seq);
+        }
+    }
+
+    /**
+     * Durably persist the current in-memory {@link #appliedSeq()} to the
+     * engine's sidecar file. Called from the background
+     * {@link com.polyglotdb.engine.EngineSidecarCommitter} on a fixed
+     * cadence (so per-write WAL eviction does NOT have to wait on an
+     * {@code raf.getFD().sync()}) and from {@code KVStore.close()} for
+     * the final flush on shutdown.
+     *
+     * <p>Default implementation is a no-op for engines that do not
+     * carry a sidecar. Engines that do (RocksDB, LMDB, HashEngine)
+     * <b>must</b> override this.
+     *
+     * @throws StorageException if the sidecar write/fsync fails
+     */
+    default void persistAppliedSeq() throws StorageException {
+        // no-op default; engines with a sidecar override this.
+    }
+
+    /**
+     * Engine-side commit for a single WAL seq whose entries have already
+     * been written via {@link com.polyglotdb.core.StorageEngine#put(String, byte[])}
+     * (or {@link com.polyglotdb.core.StorageEngine#delete(String)}). Flushes the
+     * engine (RocksDB memtable → SST, LMDB env.sync, HashEngine saveToDisk),
+     * then atomically advances {@link #appliedSeq()} to {@code seq} and
+     * writes the sidecar.
+     *
+     * <p>Implemented for the engines that have a flush-required durability
+     * model. Safe to be called from the write path after every synchronous
+     * put/delete — the {@link com.polyglotdb.wal.WALIndex#evictUpToSequence(long)}
+     * call that follows relies on this method, so the index cannot outrun
+     * the engine's actual durability.
+     *
+     * <p>Default {@link com.polyglotdb.core.StorageEngine#applyBatchAndBumpSeq}
+     * already does {@code applyBatch + flush + bump}; this is the per-entry
+     * parallel that the write coordinator drives.
+     *
+     * @param seq the WAL sequence number this put/delete has reached
+     * @throws StorageException if the flush or persist fails; the seq has
+     *         NOT been advanced and the index MUST NOT be evicted on the
+     *         caller's behalf
+     */
+    default void commitAndBumpSeq(long seq) throws StorageException {
+        setAppliedSeq(seq);
+    }
+
+    /**
      * Apply a batch of WAL entries and, only after all entries in the batch
      * are durably written to the engine, atomically advance {@link #appliedSeq()}
      * to {@code lastEntry.sequenceNumber()}.

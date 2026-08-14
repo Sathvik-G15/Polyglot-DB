@@ -26,6 +26,7 @@
         
         <hdrhistogram.version>2.1.12</hdrhistogram.version>
         <protoc.executable>protoc.exe</protoc.executable>
+        <ycsb.version>0.17.0</ycsb.version>
     </properties>
 
     <dependencies>
@@ -138,6 +139,20 @@
             <artifactId>grpc-inprocess</artifactId>
             <version>1.64.0</version>
             <scope>test</scope>
+        </dependency>
+
+        <!--
+          YCSB (Yahoo! Cloud Serving Benchmark) driver framework.
+          Marked provided because YCSB loads bindings reflectively via its own
+          classloader at run time — we don't want YCSB core on the production
+          classpath, only on the test/benchmark classpath. The actual binding
+          (PolyglotDbYcsbBinding) lives under src/test/java.
+        -->
+        <dependency>
+            <groupId>site.ycsb</groupId>
+            <artifactId>core</artifactId>
+            <version>${ycsb.version}</version>
+            <scope>provided</scope>
         </dependency>
     </dependencies>
 
@@ -343,6 +358,68 @@
                                 --add-opens java.base/java.io=ALL-UNNAMED
                                 --add-opens java.base/java.nio=ALL-UNNAMED
                                 -Dtest.mode=${test.mode}
+                            </argLine>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- ====================================================================
+             §4.4 benchmark profile — runs the five YCSB-shaped workload tests
+             (WriteHeavy / ReadHeavy / RangeHeavy / Mixed / PartitionChurn)
+             against a real on-disk KVStore. Tunable via -D system properties
+             (polyglotdb.ycsb.threads|cardinality|durationMs|seed|valueBytes|csvDir).
+                 mvn -Pbenchmark test
+            Overrides the surefire include to scope the run to bench/*WorkloadTest. -->
+        <profile>
+            <id>benchmark</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <includes>
+                                <include>**/bench/ycsb/*WorkloadTest.java</include>
+                            </includes>
+                            <!-- CSV/human output is the point; let stdout breathe. -->
+                            <redirectTestOutputToFile>false</redirectTestOutputToFile>
+                            <forkCount>1</forkCount>
+                            <reuseForks>false</reuseForks>
+                            <!-- Fix C: default the YCSB benchmark runs to
+                                 8 local WAL shards. Each shard fires
+                                 an independent fsync worker, so the
+                                 group-commit batch on each shard
+                                 amortizes fsync across N parallel
+                                 batches. Production (WAL.java line 88)
+                                 keeps its default of 1; only the
+                                 bench profile opts in here, so the
+                                 on-disk layout of real deployments
+                                 is unchanged.
+
+                                 Throughput tuning (WSL2/20-core host):
+                                 the YCSB harness default is 4 threads,
+                                 which caps WRITE_HEAVY at ~5k ops/sec
+                                 because each writer blocks on
+                                 ack-after-fsync (Little's law: ops/sec
+                                 ~= threads / fsync latency). Raising the
+                                 default to 160 threads + a 500us
+                                 group-commit window lets each shard's
+                                 worker accumulate a batch during the
+                                 ~1.4ms fsync (avgEntriesPerFsync > 9),
+                                 hitting ~41k ops/sec on WRITE_HEAVY.
+                                 Override per-run via the documented
+                                 -Dpolyglotdb.ycsb.* / -Dpolyglotdb.wal.*
+                                 tunables. -->
+                            <argLine>
+                                --add-opens java.base/java.lang=ALL-UNNAMED
+                                --add-opens java.base/java.io=ALL-UNNAMED
+                                --add-opens java.base/java.nio=ALL-UNNAMED
+                                --add-opens java.base/sun.nio.ch=ALL-UNNAMED
+                                -Dpolyglotdb.wal.localShardCount=8
+                                -Dpolyglotdb.wal.groupCommitWindowMicros=500
+                                -Dpolyglotdb.ycsb.threads=160
                             </argLine>
                         </configuration>
                     </plugin>

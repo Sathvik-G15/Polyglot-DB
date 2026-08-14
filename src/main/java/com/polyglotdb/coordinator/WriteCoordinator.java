@@ -95,12 +95,6 @@ public class WriteCoordinator {
 
     private SecondaryOverflowJournal secondaryOverflowJournal;
 
-    private final java.util.concurrent.atomic.AtomicLong consecutiveCommitFailures =
-            new java.util.concurrent.atomic.AtomicLong(0);
-    private final java.util.concurrent.atomic.AtomicBoolean throttleEnabled =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-    private volatile long lastThrottleWarningAt = 0L;
-
     public WriteCoordinator(WAL wal, WALIndex walIndex, StorageEngine engine) {
         this(wal, walIndex, engine, null, null, null, null, null);
     }
@@ -189,12 +183,74 @@ public class WriteCoordinator {
      * @throws StorageException if any step fails
      */
     public long put(String key, byte[] value, long leaderEpoch) throws StorageException {
-        if (replicationManager != null && replicationManager.isBackpressureNeeded()) {
-            throw new StorageException("Replication lag exceeded, backpressure active");
-        }
+        long seq = putInternal(key, value, leaderEpoch);
+        commitAndEvictUpToPublic(seq);
+        return seq;
+    }
+
+    /**
+     * Architectural helper added for the Bug-HRC-2 fix: PUT up to
+     * (and *not including*) the eviction step. HRC interposes between
+     * {@code putInternal(...)} and {@link #commitAndEvictUpToPublic} so
+     * it can recover the {@code WALEntry} from {@code WALIndex} before
+     * the index evicts it.
+     */
+    public long putInternal(String key, byte[] value, long leaderEpoch) throws StorageException {
+        return doPut(key, value, leaderEpoch, null, false);
+    }
+
+    /**
+     * Architectural helper added for the Bug-HRC-2 fix: PUT up to
+     * (and *not including*) the eviction step, returning the entry in an
+     * out-parameter — used by HybridReplicationCoordinator to forward
+     * the SAME WALEntry to the replication layer.
+     */
+    public long putInternalReturningEntry(String key, byte[] value, long leaderEpoch,
+                                          java.util.concurrent.atomic.AtomicReference<com.polyglotdb.wal.WALEntry> outEntry)
+            throws StorageException {
+        return doPut(key, value, leaderEpoch, outEntry, false);
+    }
+
+    public long delete(String key, long leaderEpoch) throws StorageException {
+        long seq = deleteInternal(key, leaderEpoch);
+        commitAndEvictUpToPublic(seq);
+        return seq;
+    }
+
+    public void delete(String key) throws StorageException {
+        delete(key, WALEntry.DEFAULT_EPOCH);
+    }
+
+    /**
+     * Architectural helper added for the Bug-HRC-2 fix: DELETE up to
+     * the eviction step.
+     */
+    public long deleteInternal(String key, long leaderEpoch) throws StorageException {
+        return doDelete(key, leaderEpoch, null, false);
+    }
+
+    /**
+     * Architectural helper added for the Bug-HRC-2 fix: DELETE up to
+     * the eviction step, returning the entry.
+     */
+    public long deleteInternalReturningEntry(String key, long leaderEpoch,
+                                             java.util.concurrent.atomic.AtomicReference<com.polyglotdb.wal.WALEntry> outEntry)
+            throws StorageException {
+        return doDelete(key, leaderEpoch, outEntry, false);
+    }
+
+    /** Visible-for-tests / HRC helper: commit engine durability + evict WALIndex. */
+    public void commitAndEvictUpToPublic(long seq) throws StorageException {
+        commitAndEvictUpTo(seq);
+    }
+
+    private long doPut(String key, byte[] value, long leaderEpoch,
+                       java.util.concurrent.atomic.AtomicReference<com.polyglotdb.wal.WALEntry> outEntry,
+                       boolean commitAfter)
+            throws StorageException {
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled.get()) {
+            if (effectiveMode() != WalMode.SYNCHRONOUS) {
                 try {
                     seq = wal.appendAsync(OperationType.PUT,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -223,6 +279,33 @@ public class WriteCoordinator {
                     leaderEpoch
             );
             walIndex.put(key, entry);
+            if (outEntry != null) {
+                outEntry.set(entry);
+            }
+
+            // PR-2: replication-only path now mirrors the hybrid path's
+            // markLocalAndPush behavior. The entry is durable in the
+            // local WAL (appendAsync().get() above returned), so it is
+            // safe to offer it to peers. If this call fails, the entry
+            // is still on disk and the scheduler-driven push loop will
+            // catch up on its next tick — durability is preserved.
+            //
+            // The contract is: callers that pass a non-null
+            // {@code outEntry} (the hybrid path via
+            // {@code putInternalReturningEntry}) are responsible for
+            // invoking {@code markLocalAndPush} themselves, so we skip
+            // here to avoid a double-push. The replication-only path
+            // passes {@code outEntry == null} so this branch fires.
+            if (replicationManager != null && outEntry == null) {
+                try {
+                    replicationManager.markLocalAndPush(entry);
+                } catch (RuntimeException pushErr) {
+                    logger.warn("PUSH_AFTER_COMMIT_FAILED for key={} seq={}: {}; "
+                        + "WAL entry is durable, push re-driven by scheduler later.",
+                        key, seq, pushErr.getMessage());
+                    // Do NOT propagate — entry is durable.
+                }
+            }
 
             long writeStart = System.nanoTime();
             StorageEngine writeEngine = (router != null) ? router.selectForWrite() : primaryEngine;
@@ -250,18 +333,19 @@ public class WriteCoordinator {
                     } catch (Exception e) {
                         logger.error("SecondaryOverflowJournal append failed for seq={}: {}",
                                 seq, e.getMessage());
+                        throw new StorageException(
+                            "Secondary queue full and SecondaryOverflowJournal append failed for seq=" + seq, e);
                     }
                 } else if (!offered) {
-                    logger.warn("Secondary queue full, entry seq={} for key={} may be delayed",
-                            seq, key);
+                    throw new StorageException(
+                        "Secondary queue full and no SecondaryOverflowJournal wired; "
+                            + "refusing to drop seq=" + seq + " key=" + key);
                 }
             }
 
-            // Eviction protocol: commit the engine durability for this
-            // single seq, then evict any indexed entry with seq <= the
-            // committed seq. Idempotent and bounded in memory growth — see
-            // the durability contract in {@link WALIndex#evictUpToSequence}.
-            commitAndEvictUpTo(seq);
+            if (commitAfter) {
+                commitAndEvictUpTo(seq);
+            }
 
             logger.debug("PUT key={} seq={} epoch={}", key, seq, leaderEpoch);
             return seq;
@@ -271,27 +355,16 @@ public class WriteCoordinator {
         }
     }
 
-    /**
-     * Execute a DELETE operation.
-     *
-     * <p>A tombstone entry is written to the WAL index so that reads
-     * immediately return null, even before the engine has applied the delete.
-     * This maintains read-your-writes semantics for deletes.
-     *
-     * @param key the key to delete, must not be null or empty
-     * @throws StorageException if any step fails
-     */
-    public void delete(String key) throws StorageException {
-        delete(key, WALEntry.DEFAULT_EPOCH);
-    }
-
-    public long delete(String key, long leaderEpoch) throws StorageException {
+    private long doDelete(String key, long leaderEpoch,
+                          java.util.concurrent.atomic.AtomicReference<com.polyglotdb.wal.WALEntry> outEntry,
+                          boolean commitAfter)
+            throws StorageException {
         if (replicationManager != null && replicationManager.isBackpressureNeeded()) {
             throw new StorageException("Replication lag exceeded, backpressure active");
         }
         try {
             long seq;
-            if (effectiveMode() == WalMode.ASYNC_GROUP_COMMIT && !throttleEnabled.get()) {
+            if (effectiveMode() != WalMode.SYNCHRONOUS) {
                 try {
                     seq = wal.appendAsync(OperationType.DELETE,
                             com.polyglotdb.coordinator.subscribe.WALAppendBus.Origin.LOCAL,
@@ -320,6 +393,24 @@ public class WriteCoordinator {
                     leaderEpoch
             );
             walIndex.put(key, tombstone);
+            if (outEntry != null) {
+                outEntry.set(tombstone);
+            }
+
+            // PR-2: replication-only DELETE path — see the symmetric
+            // branch in {@link #doPut}. Hybrid mode (outEntry != null)
+            // is responsible for its own markLocalAndPush via
+            // HybridReplicationCoordinator.executeWrite; we skip here
+            // to avoid a double-push.
+            if (replicationManager != null && outEntry == null) {
+                try {
+                    replicationManager.markLocalAndPush(tombstone);
+                } catch (RuntimeException pushErr) {
+                    logger.warn("PUSH_AFTER_COMMIT_FAILED (delete) for key={} seq={}: {}; "
+                        + "WAL tombstone is durable, push re-driven by scheduler later.",
+                        key, seq, pushErr.getMessage());
+                }
+            }
 
             long deleteStart = System.nanoTime();
             StorageEngine deleteEngine = (router != null) ? router.selectForDelete(key) : primaryEngine;
@@ -347,15 +438,19 @@ public class WriteCoordinator {
                     } catch (Exception e) {
                         logger.error("SecondaryOverflowJournal append failed for seq={}: {}",
                                 seq, e.getMessage());
+                        throw new StorageException(
+                            "Secondary queue full and SecondaryOverflowJournal append failed for delete seq=" + seq, e);
                     }
                 } else if (!offered) {
-                    logger.warn("Secondary queue full, delete seq={} for key={} may be delayed",
-                            seq, key);
+                    throw new StorageException(
+                        "Secondary queue full and no SecondaryOverflowJournal wired; "
+                            + "refusing to drop delete seq=" + seq + " key=" + key);
                 }
             }
 
-            // Same eviction discipline as put().
-            commitAndEvictUpTo(seq);
+            if (commitAfter) {
+                commitAndEvictUpTo(seq);
+            }
 
             logger.debug("DELETE key={} seq={} epoch={}", key, seq, leaderEpoch);
             return seq;
@@ -366,44 +461,61 @@ public class WriteCoordinator {
     }
 
     /**
-     * Commit the engine's durability for seq and evict any indexed entries
-     * whose sequence is at or below the committed seq. Idempotent.
+     * Advance the engine's in-memory applied-seq floor to {@code seq}
+     * and evict any WALIndex entries whose sequence is at or below
+     * {@code seq}. Idempotent.
      *
-     * <p>If the primary engine implements {@link
-     * com.polyglotdb.engine.EnginePersistenceContract} we use its
-     * {@code commitAndBumpSeq(seq)} helper, which flushes + persists the
-     * sidecar so the eviction is durable. Engines that do not implement
-     * {@code EPC} (e.g. legacy single-engine shims) skip the commit step — the
-     * index is still evicted because the engine write happened in-line before
-     * the index was populated.
+     * <p>This is the async-engine-commit fast path: no {@code flush()},
+     * no {@code applied_seq.meta} sidecar persist. The engine's
+     * applied-seq floor is advanced in-memory only (AtomicLong bump),
+     * so the WALIndex eviction can proceed immediately without waiting
+     * on a per-write {@code fsync}. The durable sidecar is persisted
+     * off-thread by {@link com.polyglotdb.engine.EngineSidecarCommitter}
+     * on a 100ms cadence.
+     *
+     * <p>Safety: WALIndex eviction is safe because the WAL is the
+     * durable source of truth — recovery replays from
+     * {@code wal.readCheckpoint() + 1}, not from the sidecar. A lagging
+     * sidecar only widens the WAL replay window on a future restart;
+     * it never causes data loss.
+     *
+     * <p>Engines that do not implement {@link
+     * com.polyglotdb.engine.EnginePersistenceContract} (legacy single-engine
+     * shims) skip the advance step — the index is still evicted because
+     * the engine write happened in-line before the index was populated.
      */
     private void commitAndEvictUpTo(long seq) {
         if (primaryEngine instanceof com.polyglotdb.engine.EnginePersistenceContract epc) {
-            try {
-                epc.commitAndBumpSeq(seq);
-                boolean wasThrottled = throttleEnabled.getAndSet(false);
-                if (wasThrottled) {
-                    long prior = consecutiveCommitFailures.getAndSet(0);
-                    logger.info("Engine commit succeeded after {} consecutive failures — throttle released",
-                            prior);
-                }
-            } catch (com.polyglotdb.core.StorageException e) {
-                consecutiveCommitFailures.incrementAndGet();
-                throttleEnabled.set(true);
-                long now = System.nanoTime();
-                if (now - lastThrottleWarningAt > java.util.concurrent.TimeUnit.SECONDS.toNanos(1)) {
-                    logger.warn("Engine commitAndBumpSeq({}) failed (consecutive={}): {} — engaging per-write fsync throttle",
-                            seq, consecutiveCommitFailures.get(), e.getMessage());
-                    lastThrottleWarningAt = now;
-                }
-                return;
-            }
+            epc.advanceAppliedSeq(seq);
         }
         walIndex.evictUpToSequence(seq);
     }
 
     public StorageEngine getPrimaryEngine() {
         return primaryEngine;
+    }
+
+    /**
+     * Architectural access point added for the Bug-HRC-2 fix.
+     * HybridReplicationCoordinator reads the exact WALEntry that
+     * {@link #put} / {@link #delete} just stored here, instead of
+     * reconstructing one (which previously caused a two-sources-of-truth
+     * divergence on System.nanoTime() / localNodeId / value bytes).
+     *
+     * <p><b>Subtlety:</b> callers MUST invoke this BEFORE
+     * {@link #commitAndEvictUpTo(long)} evicts the entry from the
+     * index. HRC implements this by:
+     * <ol>
+     *   <li>calling {@link #put} / {@link #delete} (which stores into
+     *       walIndex),</li>
+     *   <li>reading the entry via {@link #getWalIndex}{@code .get(key)},</li>
+     *   <li>committing the durability via {@link #commitAndEvictUpTo},</li>
+     *   <li>then handing the saved {@code WALEntry} to
+     *       {@code replicationManager.markLocalAndPush}.</li>
+     * </ol>
+     */
+    public com.polyglotdb.wal.WALIndex getWalIndex() {
+        return walIndex;
     }
 
     public boolean hasSecondaryEngine() {
@@ -415,6 +527,16 @@ public class WriteCoordinator {
     }
 
     public void setSecondaryOverflowJournal(SecondaryOverflowJournal journal) {
+        // Construct-time guard: a non-null secondaryQueue requires a
+        // non-null journal BEFORE the first write can land. Silent
+        // invocation with `null` would pierce a runtime blind spot
+        // (the put/delete fail-fast would fire on queue-saturation
+        // only, leaving the small-batch case silently dropping).
+        if (journal == null && secondaryQueue != null) {
+            throw new IllegalStateException(
+                "Cannot clear SecondaryOverflowJournal while secondaryQueue is wired. "
+                    + "Wire a non-null journal when enabling a secondary engine.");
+        }
         this.secondaryOverflowJournal = journal;
     }
 
@@ -422,6 +544,6 @@ public class WriteCoordinator {
         if (modeSelector != null) {
             return modeSelector.determine();
         }
-        return WalMode.SYNCHRONOUS;
+        return WalMode.ASYNC_GROUP_COMMIT;
     }
 }

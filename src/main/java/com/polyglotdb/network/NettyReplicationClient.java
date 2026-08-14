@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 import java.net.URI;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class NettyReplicationClient {
     private static final Logger logger = LoggerFactory.getLogger(NettyReplicationClient.class);
@@ -35,6 +36,17 @@ public class NettyReplicationClient {
     private volatile Channel channel;
     private volatile Timeout reconnectTimeout;
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
+    /**
+     * Architectural fix (Phase-2 network Bug 1): a {@code stopped}
+     * gate that blocks any pending {@link #connect()} or reconnect
+     * callback from resurrecting {@link #channel} (or scheduling a
+     * new reconnect) once {@link #stop()} has been called. Pre-fix, a
+     * reconnect listener in flight at the moment of stop could
+     * overwrite {@link #channel} with a half-shutting-down client,
+     * leaking the prior channel and running connect loops after the
+     * owning manager has been closed.
+     */
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     public NettyReplicationClient(
             ReplicationConfig config,
@@ -52,6 +64,13 @@ public class NettyReplicationClient {
     }
 
     public void connect() {
+        // Architectural fix (Bug 1 in network audit): do nothing if
+        // we've already been stopped. Pre-fix this method lacked a gate
+        // and a reconnect listener firing after stop() could resurrect
+        // channel + schedule new reconnects.
+        if (stopped.get()) {
+            return;
+        }
         URI peerUrl = config.peers().get(peerId);
 
         Bootstrap bootstrap = new Bootstrap()
@@ -74,6 +93,18 @@ public class NettyReplicationClient {
             .addListener(new ChannelFutureListener() {
                 @Override
                 public void operationComplete(ChannelFuture future) {
+                    // Architectural fix: double-check {@code stopped}
+                    // before mutating {@code channel} or scheduling a
+                    // new reconnect. The gate in {@code connect()}
+                    // is gated once at entry; this re-check covers
+                    // listeners that already entered before stop()
+                    // completed (the listener is asynchronous).
+                    if (stopped.get()) {
+                        if (future.isSuccess()) {
+                            future.channel().close();
+                        }
+                        return;
+                    }
                     if (future.isSuccess()) {
                         channel = future.channel();
                         reconnectAttempts.set(0);
@@ -96,6 +127,9 @@ public class NettyReplicationClient {
     }
 
     private void scheduleReconnect() {
+        if (stopped.get()) {
+            return;
+        }
         int attempts = reconnectAttempts.getAndIncrement();
         if (attempts >= MAX_RECONNECT_ATTEMPTS) {
             logger.error("Max reconnect attempts reached for peer {}", peerId);
@@ -115,11 +149,17 @@ public class NettyReplicationClient {
     }
 
     public void stop() {
+        // Set the gate FIRST so any in-flight listener / timer task
+        // sees it and short-circuits.
+        stopped.set(true);
         if (reconnectTimeout != null) {
             reconnectTimeout.cancel();
+            reconnectTimeout = null;
         }
-        if (channel != null) {
-            channel.close();
+        Channel ch = this.channel;
+        this.channel = null;
+        if (ch != null) {
+            ch.close();
         }
     }
 

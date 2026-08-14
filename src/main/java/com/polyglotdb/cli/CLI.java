@@ -14,17 +14,25 @@ import com.polyglotdb.grpc.GrpcServer;
 /**
  * Interactive command-line interface for the KV store.
  *
- * <p>Usage:
+ * <p>Usage (REPL mode — backward-compat):
  * <pre>
- * java -jar polyglot-db.jar [data-directory]
+ * polyglotdb [data-directory] [--grpc=<port>]
  * </pre>
  *
- * <p>Available commands:
+ * <p>Usage (server mode — Phase-3):
  * <pre>
- * put &lt;key&gt; &lt;value&gt;  store a key-value pair
- * get &lt;key&gt;          retrieve value for key
- * delete &lt;key&gt;       delete a key
- * exists &lt;key&gt;       check if key exists
+ * polyglotdb serve --port <port> [--data-dir <path>] [--hybrid]
+ * </pre>
+ *
+ * <p>Available REPL commands:
+ * <pre>
+ * put <key> <value>  store a key-value pair
+ * get <key>          retrieve value for key
+ * delete <key>       delete a key
+ * exists <key>       check if key exists
+ * stats              show workload statistics
+ * route <key>        show routing decision for key
+ * engines            show engine status
  * help               show available commands
  * exit               exit the program
  * </pre>
@@ -34,12 +42,27 @@ public class CLI {
     private static final Logger logger = LoggerFactory.getLogger(CLI.class);
 
     /**
-     * Entry point.
-     *
-     * @param args optional first argument is the data directory path,
-     *             defaults to {@code ./data}
+     * Entry point. Dispatches between the {@code serve} subcommand and the
+     * legacy REPL mode. Backwards-compat with the pre-Phase-3 invocation
+     * form is preserved: a positional data-directory followed by an
+     * optional {@code --grpc=<port>} flag still launches the REPL.
      */
     public static void main(String[] args) {
+        if (args.length > 0 && "serve".equals(args[0])) {
+            ServeCmd.run(ServeCmd.parseServeArgs(args));
+            return;
+        }
+        runRepl(args);
+    }
+
+    /**
+     * Backwards-compatible REPL implementation. Reads positional
+     * data-dir and an optional {@code --grpc=<port>} flag, then drives
+     * the interactive shell. Routes through {@link KVStore.Builder}
+     * rather than the {@code new KVStore(Path)} deprecated constructor —
+     * see Step-0 of the Phase-3 plan.
+     */
+    private static void runRepl(String[] args) {
         String dataDir = "./data";
         int grpcPort = 0;
 
@@ -58,7 +81,9 @@ public class CLI {
 
         GrpcServer grpcServer = null;
 
-        try (KVStore store = new KVStore(Paths.get(dataDir));
+        try (KVStore store = new KVStore.Builder()
+                .dataDir(Paths.get(dataDir))
+                .build();
              Scanner scanner = new Scanner(System.in)) {
 
             if (grpcPort > 0) {
@@ -121,8 +146,8 @@ public class CLI {
                             System.out.printf("Delete ratio:  %.1f%%%n", profile.deleteRatio() * 100);
                             System.out.printf("WAL hit ratio: %.1f%%%n", profile.walHitRatio() * 100);
                             System.out.println();
-                            System.out.println("Engine     Reads    Writes   Hit%%    Avg Read Ms");
-                            System.out.println("────────────────────────────────────────────────");
+                            System.out.println("Engine     Reads    Writes   Hit%    Avg Read Ms");
+                            System.out.println("-----------------------------------------------");
                             for (var entry : profile.perEngine().entrySet()) {
                                 EngineType engine = entry.getKey();
                                 var stats = entry.getValue();

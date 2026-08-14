@@ -34,6 +34,12 @@ public final class BinaryMessage {
     public record StalePeerNotice(String sourceNodeId, long floorSeq) {}
 
     public static MessageType getMessageType(byte[] frame) {
+        // PRE-PR-9: the indexed read at offset 5 was assumed safe; on a
+        // truncated frame (length < 6) this would ArrayIndexOutOfBounds
+        // before any validation could matter. Guard the bounds here.
+        if (frame == null || frame.length < HEADER_SIZE - 1) {
+            throw new MessageException("Frame too short to carry a type byte");
+        }
         return MessageType.fromCode(frame[5]);
     }
 

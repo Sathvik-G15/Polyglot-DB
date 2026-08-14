@@ -1,0 +1,21 @@
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <root level="info">
+        <appender-ref ref="CONSOLE" />
+    </root>
+
+    <!--
+      Tests run with com.polyglotdb below WARN by default so the per-op
+      DEBUG logging (WriteCoordinator / WAL group-commit / ReadCoordinator)
+      doesn't dominate benchmark measurements or flood surefire output.
+      Production ships with the main-resource logback.xml (debug on for
+      com.polyglotdb); tests override it here. Individual tests that need
+      DEBUG can re-enable via -Dlogback.configurationFile=....
+    -->
+    <logger name="com.polyglotdb" level="warn" />
+</configuration>

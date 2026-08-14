@@ -541,28 +541,31 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
     @Override
     public synchronized void close() throws StorageException {
         if (closed) {
-            // Already closed - return immediately (idempotent)
             return;
         }
 
         logger.info("Closing RocksDB engine at: {}", dbPath);
 
-        // Close the main DB handle. This stops background compaction
-        // and closes all file handles. RocksDB also does a final flush
-        // of any pending memtables automatically.
-        db.close();
+        try {
+            db.close();
+        } catch (RuntimeException e) {
+            logger.warn("RocksDB db.close() threw (background compaction in progress?): {}",
+                    e.getMessage());
+        }
 
-        // Close WriteOptions to release native memory.
-        // WriteOptions holds native resources that must be explicitly released.
-        // Order: close writeOptions before options to match allocation order
-        // (defensive coding - not strictly necessary here).
-        writeOptions.close();
+        try {
+            writeOptions.close();
+        } catch (RuntimeException e) {
+            logger.warn("RocksDB writeOptions.close() threw: {}", e.getMessage());
+        }
 
-        // Close Options to release native memory.
-        // Options holds configuration state and native pointers.
-        options.close();
+        try {
+            options.close();
+        } catch (RuntimeException e) {
+            logger.warn("RocksDB options.close() threw: {}", e.getMessage());
+        }
 
-        closed = true; // mark as closed - prevents further operations
+        closed = true;
     }
 
     /**
@@ -658,9 +661,14 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
 
         try {
             seqMeta.persist(appliedSeq.get());
-        } catch (StorageException e) {
-            logger.warn("Failed to persist appliedSeq={} — engine state is valid, recovery will reconcile",
-                    appliedSeq.get(), e);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
         }
     }
 
@@ -668,8 +676,6 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
     public void commitAndBumpSeq(long seq) throws StorageException {
         checkNotClosed();
 
-        // Only advance if newer (callers may drive this from multiple sites
-        // and we must not regress). Flush+persist so eviction is safe.
         if (seq <= appliedSeq.get()) {
             return;
         }
@@ -677,9 +683,39 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         appliedSeq.set(seq);
         try {
             seqMeta.persist(appliedSeq.get());
-        } catch (StorageException e) {
-            logger.warn("Failed to persist appliedSeq={} — engine state is valid, recovery will reconcile",
-                    appliedSeq.get(), e);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
+        }
+    }
+
+    /**
+     * Async-commit sidecar persistence: write the current
+     * {@link #appliedSeq()} to disk without flushing the memtable.
+     * Drives the {@link EngineSidecarCommitter} background loop.
+     */
+    @Override
+    public void persistAppliedSeq() throws StorageException {
+        checkNotClosed();
+        long current = appliedSeq.get();
+        if (current == 0L) {
+            return;
+        }
+        try {
+            seqMeta.persist(current);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(current);
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + current + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", current);
         }
     }
 

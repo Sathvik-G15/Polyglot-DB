@@ -9,6 +9,18 @@ import io.netty.channel.Channel;
 import java.util.Map;
 
 public interface ReplicationManager {
+    /**
+     * Phase-3 audit fix: explicit lifecycle hook. Implementations must
+     * be idempotent (second call is a no-op) and must shut down all
+     * background executors + drain the per-peer push queues before
+     * returning. Called by {@code KVStore.doClose()} via the concrete
+     * type so the rollback path can stop an instance whose concrete
+     * type is known statically.
+     *
+     * <p>Default is a no-op so existing test stubs continue to compile.
+     */
+    default void stop() { /* no-op for test stubs */ }
+
     ConnectionState getOrCreateState(Channel channel);
     void onPeerConnected(String peerId);
     void onChannelInactive(Channel channel);
@@ -23,6 +35,18 @@ public interface ReplicationManager {
     long getPeerLag(String peerId);
     ReplicationPeerState getPeerState(String peerId);
     void markPeerFailed(String peerId);
+
+    /**
+     * PR-2: number of distinct peers configured for this
+     * {@code ReplicationManager}. Returns {@code 0} when no
+     * {@link ReplicationConfig} has been wired (single-node / test
+     * stubs). The default implementation walks
+     * {@link com.polyglotdb.network.ConnectionState} maps where
+     * available; concrete classes override for accuracy.
+     */
+    default int configuredPeerCount() {
+        return 0;
+    }
 
 /**
  * Returns the highest WAL sequence number this node has applied
@@ -72,4 +96,28 @@ com.polyglotdb.replication.control.EpochGuard.Decision verifyIncomingEpoch(
  */
 default void addStaleLeaderObserver(StaleLeaderObserver observer) { /* empty default */ }
 default void removeStaleLeaderObserver(StaleLeaderObserver observer) { /* empty default */ }
+
+/**
+ * Phase-5 (QUORUM_REPLICATED) — Block the caller until {@code minAckCount}
+ * distinct peers have acked at least sequence {@code seq}, or until
+ * {@code timeoutMs} elapses (whichever fires first).
+ *
+ * <p>Implementations return {@code true} when the quorum was reached
+ * within the timeout (caller may proceed with ack-after-buffer fast
+ * path), or {@code false} when the timeout fired (caller must fall back
+ * to inline fsync to keep the write durable).
+ *
+ * <p>Default implementation returns {@code false} so stub instances
+ * (used in single-node tests) force the inline-fsync fallback path.
+ * Real implementations in {@link ReplicationManagerImpl} track per-seq
+ * peer acks and wake blocked callers.
+ *
+ * @param seq         the WAL sequence number the caller is waiting on
+ * @param minAckCount how many distinct peer ACKs are required
+ * @param timeoutMs   maximum time to wait; 0 means do not wait
+ * @return true if quorum reached, false on timeout
+ */
+default boolean awaitQuorum(long seq, int minAckCount, long timeoutMs) {
+    return false;
+}
 }

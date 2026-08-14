@@ -40,6 +40,9 @@ public class ControlPlaneServer {
     private final Path snapshotRoot;
     private final RaftServer server;
     private final LeaderOnlyStateMachine stateMachine;
+    /** Phase-3 audit fix: idempotency gate so a double-stop is safe. */
+    private final java.util.concurrent.atomic.AtomicBoolean stopped =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public ControlPlaneServer(ControlPlaneConfig config) {
         this.config = config;
@@ -80,6 +83,16 @@ public class ControlPlaneServer {
     }
 
     public void stop() {
+        // Phase-3 audit fix: idempotent stop. Pre-fix a second call
+        // re-invoked server.close() which Ratis rejects with an
+        // IllegalStateException ("RaftServer is closed"). The wrapper
+        // KVStore.close() calls stop() exactly once but the
+        // LeaderElectionService.close() does NOT also call
+        // ControlPlaneServer.stop() (only multi-node branch does), and
+        // shutdown handlers can race; idempotency costs nothing.
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
         if (server != null) {
             try {
                 server.close();
@@ -106,8 +119,31 @@ public class ControlPlaneServer {
         }
     }
 
+    /**
+     * Phase-3 audit fix P0-4: read the current leader id directly from
+     * Ratis's authoritative source ({@code getDivision(gid).getInfo()})
+     * rather than the state-machine's {@link LeaderOnlyStateMachine
+     * #currentLeaderId} field. Pre-fix, the SM field was only set on
+     * snapshot load (no Ratis callback updates it), so the value
+     * returned by this method would become stale as soon as the leader
+     * rotated after startup. Stale leader ids propagated into the
+     * {@code x-polyglotdb-leader} gRPC trailer and into the
+     * {@code NotLeaderException} leader-id, sending clients to a dead
+     * (or pre-rotation) leader indefinitely.
+     */
     public String getCurrentLeaderId() {
-        return stateMachine.getCurrentLeaderId();
+        try {
+            for (RaftGroupId gid : server.getGroupIds()) {
+                org.apache.ratis.protocol.RaftPeerId leaderId =
+                    server.getDivision(gid).getInfo().getLeaderId();
+                if (leaderId == null) return null;
+                return leaderId.toString();
+            }
+            return null;
+        } catch (Exception e) {
+            logger.warn("Error fetching current leader for nodeId={}", config.nodeId(), e);
+            return stateMachine.getCurrentLeaderId();
+        }
     }
 
     public long getCurrentTerm() {

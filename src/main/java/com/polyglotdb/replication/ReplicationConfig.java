@@ -60,6 +60,10 @@ public final class ReplicationConfig {
     private final int circuitBreakerThreshold;
     private final long circuitBreakerCooldownMs;
 
+    private final int writeQuorumSize;
+    private final long writeQuorumTimeoutMs;
+    private final long periodicPeerSyncIntervalMs;
+
     private ReplicationConfig(Builder builder) {
         this.localNodeId = builder.localNodeId;
         this.localNodeUrl = builder.localNodeUrl;
@@ -78,6 +82,10 @@ public final class ReplicationConfig {
         this.httpThreadPoolSize = builder.httpThreadPoolSize;
         this.circuitBreakerThreshold = builder.circuitBreakerThreshold;
         this.circuitBreakerCooldownMs = builder.circuitBreakerCooldownMs;
+
+        this.writeQuorumSize = builder.writeQuorumSize;
+        this.writeQuorumTimeoutMs = builder.writeQuorumTimeoutMs;
+        this.periodicPeerSyncIntervalMs = builder.periodicPeerSyncIntervalMs;
     }
 
     private Map<String, URI> derivePeers() {
@@ -172,6 +180,44 @@ public final class ReplicationConfig {
         return circuitBreakerCooldownMs;
     }
 
+    /**
+     * Quorum size for QUORUM_REPLICATED mode. Local writer blocks on
+     * {@code awaitQuorum(seq, M, timeout)} before completing the
+     * appendAsync future. Default 2 of N — survives any single node
+     * failure. Operators can raise to {@code ceil(N/2)+1} (strict majority)
+     * for stricter durability; lower to 1 to disable quorum-wait (pure
+     * ack-after-buffer with no durability win).
+     */
+    public int writeQuorumSize() {
+        return writeQuorumSize;
+    }
+
+    /**
+     * Maximum time the local writer will wait for {@code M} peer ACKs
+     * before falling back to inline local fsync. Default 1000ms; should
+     * be tuned to the cluster's typical PUSH/ACK RTT plus headroom.
+     * A timeout fires a local fsync and the put still completes — but
+     * slower, so the throughput win is bounded by the cluster's RTT
+     * distribution.
+     */
+    public long writeQuorumTimeoutMs() {
+        return writeQuorumTimeoutMs;
+    }
+
+    /**
+     * How often each peer fsyncs its own buffered WAL writes. Provides
+     * the durability floor for the QUORUM_REPLICATED mode: a peer that
+     * survives {@code periodicPeerSyncIntervalMs} after receiving a PUSH
+     * is guaranteed to have the entry on stable storage.
+     *
+     * <p>Default 10ms — close enough to a single fsync latency to keep
+     * the "all peers die simultaneously" RPO window tight, far enough
+     * apart to avoid fsync storms under sustained write load.
+     */
+    public long periodicPeerSyncIntervalMs() {
+        return periodicPeerSyncIntervalMs;
+    }
+
     public static class Builder {
 
         private String localNodeId;
@@ -193,6 +239,10 @@ public final class ReplicationConfig {
 
         private int circuitBreakerThreshold = 5;
         private long circuitBreakerCooldownMs = 30_000;
+
+        private int writeQuorumSize = 2;
+        private long writeQuorumTimeoutMs = 1_000;
+        private long periodicPeerSyncIntervalMs = 10;
 
         public Builder load(Properties props) {
             requireNonNull(props.get("node.id"), "node.id is required");
@@ -216,6 +266,8 @@ public final class ReplicationConfig {
             clusterNodes.clear();
             for (String name : nodeNames) {
                 name = name.trim();
+                requireFalse(clusterNodes.containsKey(name),
+                    "duplicate node in cluster.nodes: '" + name + "'");
                 String urlKey = name + ".url";
                 String urlStr = props.getProperty(urlKey);
                 requireNonNull(urlStr, urlKey + " is required for node: " + name);
@@ -282,6 +334,21 @@ public final class ReplicationConfig {
                 getLong(props, "replication.circuit.breaker.cooldown.ms", 30_000L);
             requireTrue(circuitBreakerCooldownMs > 0,
                 "replication.circuit.breaker.cooldown.ms must be positive");
+
+            this.writeQuorumSize =
+                getInt(props, "replication.write.quorum.size", 2);
+            requireTrue(writeQuorumSize >= 1,
+                "replication.write.quorum.size must be >= 1, got: " + writeQuorumSize);
+
+            this.writeQuorumTimeoutMs =
+                getLong(props, "replication.write.quorum.timeout.ms", 1_000L);
+            requireTrue(writeQuorumTimeoutMs > 0,
+                "replication.write.quorum.timeout.ms must be positive");
+
+            this.periodicPeerSyncIntervalMs =
+                getLong(props, "replication.periodic.peer.sync.interval.ms", 10L);
+            requireTrue(periodicPeerSyncIntervalMs > 0,
+                "replication.periodic.peer.sync.interval.ms must be positive");
 
             return this;
         }

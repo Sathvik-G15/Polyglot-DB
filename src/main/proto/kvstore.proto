@@ -67,6 +67,28 @@ message DeleteResponse {
 
 // ----------------------- Phase-3 messages -----------------------
 
+// Phase-3.5 server-side filter DSL.
+//
+// `expr` is the source text for the WHERE-style predicate. The DSL grammar,
+// operator set, identifier whitelist, and constraint caps are locked in
+// docs/phase-3.5-filter-dsl.md. Empty/absent `expr` is the identity (all-rows
+// pass-through) — clients that don't want filtering leave it blank.
+//
+// `value_is_utf8` is a one-bit gate that authorises the evaluator to UTF-8
+// decode values for the special identifier `value_as_string`. Decoding is
+// performed only when this flag is true; otherwise `ExprException
+// EVAL_GATE_VIOLATION` is thrown at evaluate-time which the gRPC layer maps
+// to Status.INVALID_ARGUMENT.
+//
+// Wire-compatibility: proto3 forward/backward compatible. A pre-3.5 client
+// sends the request without the `filter_expr` field — the server treats
+// "no field" the same as "empty expr" (identity). A pre-3.5 server ignores
+// the unknown field — the spec is unchanged.
+message FilterExpr {
+  string expr           = 1;
+  bool   value_is_utf8   = 2;
+}
+
 message ExistsRequest {
   string key = 1;
 }
@@ -89,24 +111,22 @@ message ClusterStatusResponse {
 }
 
 message RangeScanRequest {
-  string start_key     = 1;
-  string end_key       = 2;
-  bool   exclusive_end = 3;
-  uint32 chunk_size    = 4;
-  // Field 10 reserved for Phase-3.5 FilterExpr (FilterExpr filter_expr = 10;).
-  reserved 5 to 9;
-  reserved 10;
-  reserved 11 to 20;
+  string     start_key     = 1;
+  string     end_key       = 2;
+  bool       exclusive_end = 3;
+  uint32     chunk_size    = 4;
+  FilterExpr filter_expr   = 10;
+  reserved   5 to 9;
+  reserved   11 to 20;
 }
 
 message PatternQueryRequest {
-  string glob       = 1;
-  uint32 limit      = 2;
-  uint32 chunk_size = 3;
-  // Field 10 reserved for Phase-3.5 FilterExpr.
-  reserved 4 to 9;
-  reserved 10;
-  reserved 11 to 20;
+  string     glob         = 1;
+  uint32     limit        = 2;
+  uint32     chunk_size   = 3;
+  FilterExpr filter_expr  = 10;
+  reserved   4 to 9;
+  reserved   11 to 20;
 }
 
 message KeyValueEntry {

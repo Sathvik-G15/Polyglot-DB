@@ -13,7 +13,11 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Lightweight HTTP server exposing metrics in Prometheus text format.
@@ -24,6 +28,7 @@ public class MetricsServer {
     private final KVStore kvStore;
     private final SyncWorker syncWorker;
     private final int port;
+    private final ExecutorService executor;
 
     public MetricsServer(int port, KVStore kvStore, SyncWorker syncWorker) throws IOException {
         this.port = port;
@@ -31,7 +36,16 @@ public class MetricsServer {
         this.syncWorker = syncWorker;
         this.server = HttpServer.create(new InetSocketAddress(port), 0);
         this.server.createContext("/metrics", new MetricsHandler());
-        this.server.setExecutor(Executors.newSingleThreadExecutor()); // Single thread is enough for metrics
+        ThreadFactory daemonFactory = new ThreadFactory() {
+            private final AtomicInteger n = new AtomicInteger();
+            @Override public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "metrics-http-" + n.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            }
+        };
+        this.executor = Executors.newSingleThreadExecutor(daemonFactory);
+        this.server.setExecutor(this.executor);
     }
 
     public void start() {
@@ -40,7 +54,19 @@ public class MetricsServer {
     }
 
     public void stop() {
-        server.stop(1); // Wait 1 second before forcing stop
+        try {
+            server.stop(1); // Wait 1 second before forcing stop
+        } catch (Exception e) {
+            logger.warn("MetricsServer.stop() HttpServer.stop threw: {}", e.toString());
+        }
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
+                logger.warn("Metrics executor did not terminate within 2s");
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
         logger.info("MetricsServer stopped");
     }
 

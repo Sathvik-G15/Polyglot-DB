@@ -313,7 +313,10 @@ class KVStoreConcurrentTest {
 
         assertNull(fatalException.get(), "No fatal exception should occur: " + fatalException.get());
 
-        assertTrue(store.isSyncWorkerRunning() || !store.isSyncWorkerRunning(),
-                "Store should still be healthy after concurrent operations");
+        // Sanity check: the store is still operational after the mixed
+        // workload. Reading engine metrics exercises the same path that
+        // downstream consumers (MetricsServer, RPC handlers) hit.
+        assertNotNull(store.getMetrics(),
+                "Store metrics should remain accessible after concurrent operations");
     }
 }

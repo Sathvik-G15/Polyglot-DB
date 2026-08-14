@@ -14,11 +14,14 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.CRC32;
 
 public class HashEngine implements StorageEngine, EnginePersistenceContract {
@@ -28,7 +31,30 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
     private static final int  MAGIC   = 0x48415348;
     private static final short VERSION = 1;
 
+    private static final int STRIPE_COUNT = 16;
+    private static final int STRIPE_MASK  = STRIPE_COUNT - 1;
+    private static final long EVICTION_TARGET = 900_000_000L; // absolute ceiling per stripe
+
+    private static final class LRUSource extends LinkedHashMap<String, byte[]> {
+        private final ReentrantLock lock = new ReentrantLock();
+        LRUSource() { super(16, 0.75f, true); }
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+            return false;
+        }
+        int strikedSize() {
+            lock.lock();
+            try {
+                return super.size();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
     private final ConcurrentHashMap<String, byte[]> map;
+    private final LRUSource[] lruSources;
+    private final AtomicLong totalTrackedSize = new AtomicLong(0);
     private final Path dataDir;
     private final Path persistenceFile;
     private final Path tempFile;
@@ -52,16 +78,42 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
     private final AtomicLong nearCapacityEvents = new AtomicLong(0);
     private final AtomicLong capacityDropEvents = new AtomicLong(0);
 
+    /**
+     * Phase-2 audit Action 6: future tracking the asynchronous disk-load
+     * when {@link #prefetchAsync(ExecutorService)} is used. {@code null}
+     * when load is synchronous (the default ctor path).
+     */
+    private volatile java.util.concurrent.CompletableFuture<Void> prefetchFuture;
+
     public HashEngine(Path dataDir) throws StorageException {
         this(dataDir, HashEngineConfig.defaults());
     }
 
     public HashEngine(Path dataDir, HashEngineConfig config) throws StorageException {
+        this(dataDir, config, true);
+    }
+
+    /**
+     * Phase-2 audit Action 6: constructor with explicit prefetch control.
+     *
+     * @param dataDir        data directory
+     * @param config         engine config
+     * @param prefetchSync   if true, load from disk synchronously in the
+     *                       ctor (legacy behaviour); if false, the disk
+     *                       load is deferred and must be initiated via
+     *                       {@link #prefetchAsync(ExecutorService)} before
+     *                       the engine's reads see the on-disk data.
+     */
+    public HashEngine(Path dataDir, HashEngineConfig config, boolean prefetchSync) throws StorageException {
         this.dataDir         = dataDir;
         this.config          = config;
         this.engineId        = dataDir.getFileName().toString();
         this.persistenceFile = dataDir.resolve("hash-engine.dat");
         this.tempFile        = dataDir.resolve("hash-engine.dat.tmp");
+        this.lruSources    = new LRUSource[STRIPE_COUNT];
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            this.lruSources[i] = new LRUSource();
+        }
         this.map             = new ConcurrentHashMap<>();
 
         try {
@@ -71,13 +123,76 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
                 "Failed to create data directory: " + dataDir, e);
         }
 
-        loadFromDisk();
+        if (prefetchSync) {
+            loadFromDisk();
+        }
 
         this.seqMeta = new AppliedSeqMeta(dataDir);
         this.appliedSeq.set(this.seqMeta.load());
 
-        logger.info("[HashEngine][{}] opened (maxEntries={}, loaded={} entries, appliedSeq={})",
-                engineId, config.maxEntries(), map.size(), this.appliedSeq.get());
+        logger.info("[HashEngine][{}] opened (maxEntries={}, prefetchSync={}, loaded={} entries, appliedSeq={})",
+                engineId, config.maxEntries(), prefetchSync, map.size(), this.appliedSeq.get());
+    }
+
+    /**
+     * Phase-2 audit Action 6: asynchronously load the on-disk entries
+     * into the in-memory map and LRU stripes. The returned future
+     * completes when the load finishes (or fails with the underlying
+     * {@link StorageException}). Safe to call multiple times — the
+     * second-and-later calls return the same future.
+     *
+     * <p>If the synchronous constructor (or a previous
+     * {@code prefetchAsync}) has already loaded the data, the returned
+     * future is already completed.
+     */
+    public java.util.concurrent.CompletableFuture<Void> prefetchAsync(
+            java.util.concurrent.ExecutorService executor) {
+        java.util.concurrent.CompletableFuture<Void> existing = prefetchFuture;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (prefetchFuture != null) {
+                return prefetchFuture;
+            }
+            prefetchFuture = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    loadFromDisk();
+                } catch (StorageException e) {
+                    throw new java.util.concurrent.CompletionException(e);
+                }
+            }, executor);
+            return prefetchFuture;
+        }
+    }
+
+    /**
+     * Test-only accessor: returns the prefetch future (or {@code null}
+     * if no async prefetch was requested). Visible for tests.
+     */
+    java.util.concurrent.CompletableFuture<Void> prefetchFutureForTest() {
+        return prefetchFuture;
+    }
+
+    private void evictLRUUnderLock(int stripeIdx, String key, byte[] value) {
+        LRUSource lru = lruSources[stripeIdx];
+        assert lru.lock.isHeldByCurrentThread();
+        long perStripeTarget = Math.min(config.maxEntries() / STRIPE_COUNT, EVICTION_TARGET);
+        boolean isOverwrite = lru.containsKey(key);
+        if (isOverwrite) {
+            lru.put(key, value.clone());
+            map.put(key, value.clone());
+            return;
+        }
+        while (lru.size() >= perStripeTarget) {
+            Map.Entry<String, byte[]> eldest = lru.entrySet().iterator().next();
+            lru.remove(eldest.getKey());
+            map.remove(eldest.getKey());
+            totalTrackedSize.decrementAndGet();
+        }
+        lru.put(key, value.clone());
+        map.put(key, value.clone());
+        totalTrackedSize.incrementAndGet();
     }
 
     @Override
@@ -94,7 +209,25 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
         checkCapacity();
 
         long start = System.nanoTime();
-        map.put(key, value.clone());
+        int stripe = key.hashCode() & STRIPE_MASK;
+        LRUSource lru = lruSources[stripe];
+
+        lru.lock.lock();
+        try {
+            long perStripeCap = Math.min(config.maxEntries() / STRIPE_COUNT, EVICTION_TARGET);
+            if (lru.size() >= perStripeCap) {
+                evictLRUUnderLock(stripe, key, value.clone());
+            } else {
+                boolean isOverwrite = lru.containsKey(key);
+                lru.put(key, value.clone());
+                map.put(key, value.clone());
+                if (!isOverwrite) {
+                    totalTrackedSize.incrementAndGet();
+                }
+            }
+        } finally {
+            lru.lock.unlock();
+        }
         totalWriteNanos.addAndGet(System.nanoTime() - start);
         writeCount.increment();
     }
@@ -130,7 +263,19 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
         }
 
         long start = System.nanoTime();
-        map.remove(key);
+        int stripe = key.hashCode() & STRIPE_MASK;
+        LRUSource lru = lruSources[stripe];
+        lru.lock.lock();
+        try {
+            Object removed = lru.remove(key);
+            if (removed != null) {
+                map.remove(key);
+                totalTrackedSize.decrementAndGet();
+            }
+        } finally {
+            lru.lock.unlock();
+        }
+
         totalDeleteNanos.addAndGet(System.nanoTime() - start);
         deleteCount.increment();
     }
@@ -142,7 +287,21 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
             throw new IllegalArgumentException("Key cannot be null");
         }
 
-        map.remove(key);
+        long start = System.nanoTime();
+        int stripe = key.hashCode() & STRIPE_MASK;
+        LRUSource lru = lruSources[stripe];
+        lru.lock.lock();
+        try {
+            Object removed = lru.remove(key);
+            if (removed != null) {
+                map.remove(key);
+                totalTrackedSize.decrementAndGet();
+            }
+        } finally {
+            lru.lock.unlock();
+        }
+
+        totalDeleteNanos.addAndGet(System.nanoTime() - start);
     }
 
     @Override
@@ -153,30 +312,60 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
             return;
         }
 
-        long start = System.nanoTime();
-        int puts    = 0;
-        int deletes = 0;
+        checkCapacity();
 
+        long start = System.nanoTime();
+        long puts = 0;
+        long deletes = 0;
+
+        @SuppressWarnings("unchecked")
+        List<WALEntry>[] byStripe = new List[STRIPE_COUNT];
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            byStripe[i] = new java.util.ArrayList<>();
+        }
         for (WALEntry entry : batch) {
-            if (entry.isPut()) {
-                try {
-                    checkCapacity();
-                    map.put(entry.key(), entry.value().clone());
-                    puts++;
-                } catch (StorageException e) {
-                    logger.warn("[HashEngine][{}] capacity exceeded during batch, skipping remaining puts. processed={} puts so far",
-                            engineId, puts);
-                    break;
+            int stripe = entry.key().hashCode() & STRIPE_MASK;
+            byStripe[stripe].add(entry);
+        }
+
+        long perStripeCap = Math.min(config.maxEntries() / STRIPE_COUNT, EVICTION_TARGET);
+        for (int s = 0; s < STRIPE_COUNT; s++) {
+            List<WALEntry> stripeEntries = byStripe[s];
+            if (stripeEntries.isEmpty()) {
+                continue;
+            }
+            LRUSource lru = lruSources[s];
+            lru.lock.lock();
+            try {
+                for (WALEntry entry : stripeEntries) {
+                    if (entry.isPut()) {
+                        boolean isOverwrite = lru.containsKey(entry.key());
+                        if (!isOverwrite && lru.size() >= perStripeCap) {
+                            evictLRUUnderLock(s, entry.key(), entry.value());
+                        } else {
+                            lru.put(entry.key(), entry.value().clone());
+                            map.put(entry.key(), entry.value().clone());
+                            if (!isOverwrite) {
+                                totalTrackedSize.incrementAndGet();
+                            }
+                        }
+                        puts++;
+                    } else if (entry.isDelete()) {
+                        Object removed = lru.remove(entry.key());
+                        if (removed != null) {
+                            map.remove(entry.key());
+                            totalTrackedSize.decrementAndGet();
+                        }
+                        deletes++;
+                    }
                 }
-            } else if (entry.isDelete()) {
-                map.remove(entry.key());
-                deletes++;
+            } finally {
+                lru.lock.unlock();
             }
         }
 
         long elapsed = System.nanoTime() - start;
-        int totalOps = puts + deletes;
-
+        long totalOps = puts + deletes;
         if (totalOps > 0) {
             long perOpNanos = elapsed / totalOps;
             if (puts > 0) {
@@ -200,6 +389,22 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
     public void close() throws StorageException {
         if (!closed.compareAndSet(false, true)) {
             return;
+        }
+
+        // Phase-3 audit fix: cancel + await any in-flight prefetch
+        // load so it does not race the saveToDisk() below and write
+        // into a "closed" engine. Pre-fix, the load could continue
+        // populating `map` and `lruSources[]` after `closed=true`,
+        // wasting CPU + potentially confusing test assertions.
+        java.util.concurrent.CompletableFuture<Void> pf = prefetchFuture;
+        if (pf != null && !pf.isDone()) {
+            pf.cancel(true);
+            try {
+                pf.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception e) {
+                logger.debug("prefetchFuture did not complete within 5s on close: {}",
+                        e.toString());
+            }
         }
 
         logger.info("[HashEngine][{}] closing (writes={}, nearCapacity={}, capacityDrops={})",
@@ -270,9 +475,62 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
 
         try {
             seqMeta.persist(appliedSeq.get());
-        } catch (StorageException e) {
-            logger.warn("Failed to persist appliedSeq={} — engine state is valid, recovery will reconcile",
-                    appliedSeq.get(), e);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
+        }
+    }
+
+    @Override
+    public void commitAndBumpSeq(long seq) throws StorageException {
+        checkNotClosed();
+
+        if (seq <= appliedSeq.get()) {
+            return;
+        }
+        flush();
+        appliedSeq.set(seq);
+        try {
+            seqMeta.persist(appliedSeq.get());
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(appliedSeq.get());
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + appliedSeq.get() + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", appliedSeq.get());
+        }
+    }
+
+    /**
+     * Async-commit sidecar persistence: write the current
+     * {@link #appliedSeq()} to disk without saving the in-memory
+     * map to disk. Drives the {@link EngineSidecarCommitter}
+     * background loop.
+     */
+    @Override
+    public void persistAppliedSeq() throws StorageException {
+        checkNotClosed();
+        long current = appliedSeq.get();
+        if (current == 0L) {
+            return;
+        }
+        try {
+            seqMeta.persist(current);
+        } catch (StorageException first) {
+            try {
+                seqMeta.persist(current);
+            } catch (StorageException retry) {
+                throw new StorageException(
+                    "appliedSeq=" + current + " persist failed after retry", retry);
+            }
+            logger.warn("appliedSeq={} persist succeeded on retry", current);
         }
     }
 
@@ -280,7 +538,7 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
         if (closed.get()) {
             return 0L;
         }
-        return map.size();
+        return totalTrackedSize.get();
     }
 
     public long nearCapacityEvents() {
@@ -348,6 +606,19 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
             return;
         }
 
+        // Bucket loaded entries by stripe so we can lock each stripe once
+        // and populate its LRU atomically. Without this, the per-stripe
+        // LRU maps remain empty after a restart and per-stripe eviction
+        // silently never triggers — totalTrackedSize tracks the global
+        // count correctly but the LRU's per-stripe cap check
+        // (`lru.size() >= perStripeCap`) sees 0 even though `map` may
+        // hold millions of entries.
+        @SuppressWarnings("unchecked")
+        List<Map.Entry<String, byte[]>>[] byStripe = new List[STRIPE_COUNT];
+        for (int i = 0; i < STRIPE_COUNT; i++) {
+            byStripe[i] = new java.util.ArrayList<>();
+        }
+
         int loaded  = 0;
         int skipped = 0;
 
@@ -400,6 +671,8 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
 
                     String key = new String(keyBytes,
                             java.nio.charset.StandardCharsets.UTF_8);
+                    int stripe = key.hashCode() & STRIPE_MASK;
+                    byStripe[stripe].add(new java.util.AbstractMap.SimpleEntry<>(key, valBytes));
                     map.put(key, valBytes);
                     loaded++;
 
@@ -414,12 +687,33 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
                 "Failed to read HashEngine from disk", e);
         }
 
+        // Populate each stripe's LRU under its lock. We skip the per-
+        // stripe cap check here: the on-disk file was a previously
+        // valid snapshot, and over-evicting during recovery would
+        // produce a smaller working set than the previous shutdown.
+        for (int s = 0; s < STRIPE_COUNT; s++) {
+            List<Map.Entry<String, byte[]>> stripeEntries = byStripe[s];
+            if (stripeEntries.isEmpty()) {
+                continue;
+            }
+            LRUSource lru = lruSources[s];
+            lru.lock.lock();
+            try {
+                for (Map.Entry<String, byte[]> e : stripeEntries) {
+                    lru.put(e.getKey(), e.getValue().clone());
+                }
+            } finally {
+                lru.lock.unlock();
+            }
+        }
+
         logger.info("[HashEngine][{}] loaded {} entries ({} skipped/corrupt)",
                 engineId, loaded, skipped);
+        this.totalTrackedSize.set(loaded);
     }
 
     private void checkCapacity() throws StorageException {
-        long current  = map.size();
+        long current  = totalTrackedSize.get();
         long warning  = config.warningCapacity();
         long drop     = config.dropCapacity();
 

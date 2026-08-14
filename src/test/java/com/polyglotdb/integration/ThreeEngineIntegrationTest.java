@@ -3,10 +3,12 @@ package com.polyglotdb.integration;
 import com.polyglotdb.KVStore;
 import com.polyglotdb.core.EngineType;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -20,6 +22,20 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class ThreeEngineIntegrationTest {
 
+    /**
+     * Probe whether lmdb-java's direct-buffer allocation is workable on
+     * this JVM. The native library on Windows hosts rejects heap buffers
+     * regardless of caller-side choice; skip these tests accordingly.
+     */
+    private static boolean lmdbDirectBuffersAvailable() {
+        try {
+            ByteBuffer.allocateDirect(64);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @TempDir
     Path tempDir;
 
@@ -27,6 +43,8 @@ class ThreeEngineIntegrationTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        Assumptions.assumeTrue(lmdbDirectBuffersAvailable(),
+                "lmdb-java direct-buffer support unavailable on this JVM/platform");
         store = new KVStore.Builder()
                 .dataDir(tempDir)
                 .enableSecondary(true)

@@ -86,16 +86,40 @@ public class WALWatermark {
      * Record that a particular peer has applied up to and including
      * sequence {@code seq} on its side.
      *
+     * <p>Phase-T1 monotonicity: orphan peers or peers whose local clock
+     * regresses (e.g. during replay-during-recovery, or noisy network
+     * causing duplicate pushes) may emit an {@code observed()} with a
+     * {@code seq} lower than a previously-observed value. Such a
+     * regression is silently ignored via {@code updateAndGet(Math.max)};
+     * this prevents the cluster watermark from
+     * flowing backwards — which would in turn cause the truncator to
+     * drop WAL entries that the peer still needs but has not yet
+     * acknowledged. Stale-epoch clamping of this kind is common in
+     * peer-replication systems (etcd, CockroachDB) and is safe under the
+     * hybrid model's correctness contract.
+     *
      * @param peerId  unique peer identifier
      * @param seq     the highest sequence number this peer has confirmed applied
      */
     public void observed(String peerId, long seq) {
-        if (peerId == null || peerId.equals(thisNodeId)) {
+        if (peerId == null) return;
+        // BUG-N6 FIX: thisNodeId may be null during the bootstrap window
+        // (before start() calls setThisNodeId). String.equals(null) returns
+        // false, so a self-ACK arriving before setThisNodeId was called
+        // would be inserted into peerAppliedSeq, corrupting clusterHas().
+        // Guard with an explicit null-check first.
+        if (thisNodeId != null && peerId.equals(thisNodeId)) {
             return;
         }
-        peerAppliedSeq.computeIfAbsent(peerId, k -> new AtomicLong(0L))
-                .set(seq);
-        logger.trace("Peer {} appliedSeq updated to {}", peerId, seq);
+        AtomicLong holder = peerAppliedSeq.computeIfAbsent(
+            peerId, k -> new AtomicLong(0L));
+        long prev = holder.updateAndGet(prev0 -> Math.max(prev0, seq));
+        if (prev != seq) {
+            logger.trace("Peer {} regression observed: seq={} ignored, kept {}", 
+                peerId, seq, prev);
+        } else {
+            logger.trace("Peer {} appliedSeq updated to {}", peerId, seq);
+        }
     }
 
     /**
@@ -104,9 +128,7 @@ public class WALWatermark {
      * @param seq this node's own applied sequence
      */
     public void setMyAppliedSeq(long seq) {
-        myAppliedSeq.set(seq);
-        // Tier the watermark so a peer's own propagated seq never
-        // accidentally counts as another replica's report.
+        myAppliedSeq.updateAndGet(prev -> Math.max(prev, seq));
     }
 
     public long getMyAppliedSeq() {

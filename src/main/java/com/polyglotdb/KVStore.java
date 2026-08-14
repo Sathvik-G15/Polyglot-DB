@@ -30,6 +30,7 @@ import com.polyglotdb.replication.log.WALWatermark;
 import com.polyglotdb.wal.WAL;
 import com.polyglotdb.wal.WALEntry;
 import com.polyglotdb.wal.WALIndex;
+import com.polyglotdb.wal.WalModeSelector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -179,6 +180,13 @@ public class KVStore implements AutoCloseable {
     private final PeerConnectionManager peerConnectionManager;
 
     /**
+     * Cached thread pool for replication I/O threads. Stored as a field
+     * so it can be shut down in {@link #doClose()}. When non-null the
+     * single-node constructor path leaves this null.
+     */
+    private java.util.concurrent.ExecutorService replicationExecutor;
+
+    /**
      * Tracks workload statistics for routing decisions and observability.
      */
     private final WorkloadTracker workloadTracker;
@@ -241,6 +249,17 @@ public class KVStore implements AutoCloseable {
      * leak entries.
      */
     private final WALTruncator walTruncator;
+
+    /**
+     * Background committer that periodically persists the primary engine's
+     * in-memory {@code appliedSeq} to its sidecar file. Off-loads the
+     * per-write fsync that {@link WriteCoordinator#commitAndEvictUpToPublic}
+     * used to perform synchronously, so the per-write path no longer
+     * blocks on {@code raf.getFD().sync() + atomic move}. The durable
+     * WAL remains the source of truth for crash recovery; the sidecar is
+     * a secondary floor ({@link com.polyglotdb.engine.EnginePersistenceContract}).
+     */
+    private com.polyglotdb.engine.EngineSidecarCommitter engineSidecarCommitter;
 
     /**
      * Optional metrics server to expose Prometheus metrics.
@@ -331,6 +350,14 @@ public class KVStore implements AutoCloseable {
 
         this.wal = new WAL(dataDir.resolve("wal.log"));
         this.wal.setAppendBus(walAppendBus);
+        // Wire the WAL mode selector so the group-commit worker is engaged
+        // by default. Single-node stores default to ASYNC_GROUP_COMMIT
+        // (the safe-default fast path) via the selector's determine(); the
+        // hybrid constructor overrides hybridMode + leaseConfidence once the
+        // leader service is up.
+        com.polyglotdb.wal.WalModeSelector walModeSelector =
+            new com.polyglotdb.wal.WalModeSelector();
+        this.wal.setModeSelector(walModeSelector);
         this.walIndex = new WALIndex(100_000);
 
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
@@ -375,6 +402,7 @@ public class KVStore implements AutoCloseable {
         this.operationRouter = new OperationRouter(workloadTracker, hashEngine, secondaryEngine, primaryEngine);
 
         this.writeCoordinator = new WriteCoordinator(wal, walIndex, primaryEngine, secondaryQueue, null, hashEngine, operationRouter, workloadTracker);
+        this.writeCoordinator.setModeSelector(walModeSelector);
         this.writeCoordinator.setSecondaryOverflowJournal(overflowJournal);
         this.readCoordinator = new ReadCoordinator(walIndex, primaryEngine, operationRouter, workloadTracker);
 
@@ -396,6 +424,8 @@ public class KVStore implements AutoCloseable {
                 WALTruncator.DEFAULT_TRUNCATE_INTERVAL_MS);
 
         recover();
+
+        startEngineSidecarCommitter();
 
         if (metricsPort > 0) {
             try {
@@ -429,6 +459,27 @@ public class KVStore implements AutoCloseable {
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
         this.wal = new WAL(dataDir.resolve("wal.log"), replConfig.localNodeId());
         this.wal.setAppendBus(walAppendBus);
+        // Wire the WAL mode selector. Replication-mode single-node stores
+        // default to ASYNC_GROUP_COMMIT — the selector's determine()
+        // returns ASYNC unless hybridMode is explicitly set. Hybrid mode
+        // overrides this once the leader service starts.
+        com.polyglotdb.wal.WalModeSelector walModeSelector =
+            new com.polyglotdb.wal.WalModeSelector();
+        // Phase-5 (QUORUM_REPLICATED): wire the cluster size so the
+        // selector can auto-pick QUORUM_REPLICATED when N>=3. The supplier
+        // reads from the immutable replConfig so it never changes after
+        // startup (replacing the supplier is a separate config knob).
+        final int clusterSize = replConfig.clusterNodes().size();
+        walModeSelector.setClusterSizeSupplier(() -> clusterSize);
+        // PR-2: opt the replication-only constructor into QUORUM_REPLICATED
+        // when the cluster is large enough. The flag is independent of
+        // {@code hybridMode} so single-node deployments (N<3) keep the
+        // async-group-commit default and don't accidentally trigger the
+        // quorum path with no peers to ack.
+        if (clusterSize >= 3) {
+            walModeSelector.setQuorumModeEnabled(true);
+        }
+        this.wal.setModeSelector(walModeSelector);
         this.walIndex = new WALIndex(100_000);
 
         this.secondaryEngine = null;
@@ -437,17 +488,18 @@ public class KVStore implements AutoCloseable {
         this.syncThread = null;
         this.hashEngine = null;
 
-        java.util.concurrent.ExecutorService replExecutor =
+        this.replicationExecutor =
             java.util.concurrent.Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r, "replication-" + new java.util.concurrent.atomic.AtomicInteger(1).getAndIncrement());
                 return t;
             });
 
         this.replicationManager = new ReplicationManagerImpl(
-            replConfig, wal, primaryEngine, replConfig.localNodeId(), replExecutor
+            replConfig, wal, primaryEngine, replConfig.localNodeId(), this.replicationExecutor,
+            this.walWatermark
         );
         this.peerConnectionManager = new PeerConnectionManager(
-            replConfig, replicationManager, replConfig.localNodeId(), replExecutor
+            replConfig, replicationManager, replConfig.localNodeId(), this.replicationExecutor
         );
         this.leaderElectionService = null;
         this.hybridReplicationCoordinator = null;
@@ -462,9 +514,34 @@ public class KVStore implements AutoCloseable {
 
         this.replicationManager.setPeerConnectionManager(this.peerConnectionManager);
 
+        // PR-2 (QUORUM_REPLICATED): give the WAL a handle on the
+        // replication manager so its group-commit workers can await the
+        // M-of-N peer quorum before completing each appendAsync future.
+        // Without this attachment, QUORUM_REPLICATED mode silently falls
+        // back to inline fsync (see WALShard.awaitQuorumForBatch).
+        //
+        // The 3-arg overload also wires
+        // {@code replConfig.periodicPeerSyncIntervalMs()} so
+        // {@link WALShard#isBufferedMode()} returns true once a
+        // replication manager is attached. Without this,
+        // {@code isBufferedMode()} would still be false because the
+        // field defaults to 0L and the periodic fsync thread never
+        // starts.
+        this.wal.attachReplicationManager(this.replicationManager,
+            replConfig.writeQuorumTimeoutMs(),
+            replConfig.periodicPeerSyncIntervalMs());
+
+        // PR-2: plumb the configured write-quorum size M into every
+        // local shard so awaitQuorumForBatch honors the operator's
+        // intent rather than the previously hard-coded
+        // {@code Math.min(2, clusterSize-1)} which silently capped
+        // M-of-N at 2.
+        this.wal.setWriteQuorumSize(replConfig.writeQuorumSize());
+
         this.workloadTracker = new WorkloadTracker();
         this.operationRouter = new OperationRouter(workloadTracker, null, null, primaryEngine);
         this.writeCoordinator = new WriteCoordinator(wal, walIndex, primaryEngine, secondaryQueue, replicationManager, null, operationRouter, workloadTracker);
+        this.writeCoordinator.setModeSelector(walModeSelector);
         this.readCoordinator = new ReadCoordinator(walIndex, primaryEngine, operationRouter, workloadTracker);
 
         // Seed the cluster watermark from the engine's durably-applied seq.
@@ -480,11 +557,71 @@ public class KVStore implements AutoCloseable {
 
         recover();
 
+        startEngineSidecarCommitter();
+
         this.metricsServer = null;
 
         walTruncator.start();
 
         logger.info("KVStore ready at: {} (nodeId={})", dataDir, replConfig.localNodeId());
+    }
+
+    private static void closeQuietly(com.polyglotdb.core.StorageEngine c, String name) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Exception e) {
+            logger.warn("Quiet close failed for {}: {}", name, e.toString());
+        }
+    }
+
+    private static void closeQuietly(WAL c, String name) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Exception e) {
+            logger.warn("Quiet close failed for {}: {}", name, e.toString());
+        }
+    }
+
+    private static void closeQuietly(LeaderElectionService c, String name) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Exception e) {
+            logger.warn("Quiet close failed for {}: {}", name, e.toString());
+        }
+    }
+
+    private static void shutdownExecutorQuietly(java.util.concurrent.ExecutorService exec) {
+        if (exec == null) return;
+        exec.shutdownNow();
+        try {
+            if (!exec.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                logger.warn("Executor did not terminate within 2s");
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void rollbackHybridStartup(
+            WAL wal,
+            com.polyglotdb.core.StorageEngine primaryEngine,
+            LeaderElectionService leaderElectionService,
+            com.polyglotdb.replication.ReplicationManager replicationManager,
+            com.polyglotdb.network.PeerConnectionManager peerConnectionManager,
+            java.util.concurrent.ExecutorService replicationExecutor) {
+        if (replicationManager != null) {
+            try { replicationManager.stop(); } catch (Exception e) { logger.warn("replicationManager.stop: {}", e.toString()); }
+        }
+        if (peerConnectionManager != null) {
+            try { peerConnectionManager.stop(); } catch (Exception e) { logger.warn("peerConnectionManager.stop: {}", e.toString()); }
+        }
+        shutdownExecutorQuietly(replicationExecutor);
+        closeQuietly(leaderElectionService, "leaderElectionService");
+        closeQuietly(wal, "wal");
+        closeQuietly(primaryEngine, "primaryEngine");
     }
 
     /**
@@ -526,6 +663,24 @@ public class KVStore implements AutoCloseable {
         this.primaryEngine = new RocksDBEngine(dataDir.resolve("rocksdb"));
         this.wal = new WAL(dataDir.resolve("wal.log"), replCfg.localNodeId());
         this.wal.setAppendBus(walAppendBus);
+        // Hybrid mode: the selector is wired AFTER the leader service
+        // starts so the lease-confidence callback can consult live state.
+        // Initial hybridMode=true and a defensive leaseConfidence
+        // supplier — overridden in Step 4 once the leader service is up.
+        // Phase-3 audit fix: leaseConfidence is set to a defensive
+        // () -> false BEFORE setHybridMode(true) so any concurrent
+        // wal.appendAsync during startup falls back to SYNCHRONOUS
+        // (safe default) rather than ASYNC_GROUP_COMMIT (which would
+        // trust an uninitialised lease state). The real callback is
+        // installed in Step 4 after LeaderElectionService.start().
+        WalModeSelector walModeSelector = new WalModeSelector();
+        walModeSelector.setLeaseConfidence(() -> false);
+        walModeSelector.setHybridMode(true);
+        // Phase-5 (QUORUM_REPLICATED): wire cluster size so AUTO mode
+        // picks QUORUM_REPLICATED when N>=3.
+        final int clusterSize = replCfg.clusterNodes().size();
+        walModeSelector.setClusterSizeSupplier(() -> clusterSize);
+        this.wal.setModeSelector(walModeSelector);
         this.walIndex = new WALIndex(100_000);
 
         this.secondaryEngine = null;
@@ -546,13 +701,15 @@ public class KVStore implements AutoCloseable {
         try {
             this.leaderElectionService = LeaderElectionService.start(ctrlCfg);
         } catch (IOException e) {
+            closeQuietly(wal, "wal");
+            closeQuietly(primaryEngine, "primaryEngine");
             throw new StorageException("Failed to start LeaderElectionService", e);
         }
 
         // ----------------------------------------------------------------
         // Step 2 — Instantiate the replication subsystem.
         // ----------------------------------------------------------------
-        java.util.concurrent.ExecutorService replExecutor =
+        this.replicationExecutor =
             java.util.concurrent.Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r,
                     "replication-" + new java.util.concurrent.atomic.AtomicInteger(1).getAndIncrement());
@@ -560,35 +717,76 @@ public class KVStore implements AutoCloseable {
             });
 
         this.replicationManager = new ReplicationManagerImpl(
-            replCfg, wal, primaryEngine, replCfg.localNodeId(), replExecutor
+            replCfg, wal, primaryEngine, replCfg.localNodeId(), this.replicationExecutor,
+            this.walWatermark
         );
         this.peerConnectionManager = new PeerConnectionManager(
-            replCfg, replicationManager, replCfg.localNodeId(), replExecutor
+            replCfg, replicationManager, replCfg.localNodeId(), this.replicationExecutor
         );
 
         // ----------------------------------------------------------------
         // Step 3 — START replication. The leader service is already up and
         // observable, so the very first outbound PUSH will carry the
         // current Raft term as its leaderEpoch.
+        //
+        // Phase-3 audit fix: any failure during the post-LeaderElection
+        // startup must roll back LeaderElectionService + wal + primaryEngine
+        // so a transient startup failure (e.g. Netty port bind failure)
+        // does not leak native handles. Pre-fix the constructor returned
+        // without closing anything on failure.
         // ----------------------------------------------------------------
+        boolean replicationStarted = false;
         try {
             this.replicationManager.start();
             this.peerConnectionManager.start();
+            replicationStarted = true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            rollbackHybridStartup(wal, primaryEngine, leaderElectionService,
+                replicationManager, peerConnectionManager, replicationExecutor);
             throw new StorageException("Interrupted while starting replication", e);
+        } catch (RuntimeException e) {
+            rollbackHybridStartup(wal, primaryEngine, leaderElectionService,
+                replicationManager, peerConnectionManager, replicationExecutor);
+            throw new StorageException("Failed to start replication", e);
+        }
+        if (!replicationStarted) {
+            // Defensive: should be unreachable given the two branches above.
+            rollbackHybridStartup(wal, primaryEngine, leaderElectionService,
+                replicationManager, peerConnectionManager, replicationExecutor);
+            throw new StorageException("Replication failed to start (unknown error)");
         }
 
         this.replicationManager.setPeerConnectionManager(this.peerConnectionManager);
 
+        // Phase-5 (QUORUM_REPLICATED): wire WAL <-> replication manager so
+        // the group-commit workers can await the M-of-N peer quorum.
+        this.wal.attachReplicationManager(this.replicationManager,
+            replCfg.writeQuorumTimeoutMs());
+
         // ----------------------------------------------------------------
         // Step 4 — Common monkey-pieces.
+        //
+        // Wire the lease-confidence callback so the WalModeSelector picks
+        // ASYNC_GROUP_COMMIT while the leader holds its lease (the steady-
+        // state fast path) and falls back to SYNCHRONOUS when lease
+        // confidence drops (safety net during leadership transitions).
         // ----------------------------------------------------------------
+        walModeSelector.setLeaseConfidence(() -> {
+            try {
+                return this.leaderElectionService != null
+                    && this.leaderElectionService.ownsLease();
+            } catch (RuntimeException e) {
+                return false;
+            }
+        });
+
         this.workloadTracker = new WorkloadTracker();
         this.operationRouter = new OperationRouter(workloadTracker, null, null, primaryEngine);
         this.writeCoordinator = new WriteCoordinator(
             wal, walIndex, primaryEngine, secondaryQueue,
             replicationManager, null, operationRouter, workloadTracker);
+        this.writeCoordinator.setModeSelector(walModeSelector);
         this.readCoordinator = new ReadCoordinator(
             walIndex, primaryEngine, operationRouter, workloadTracker);
 
@@ -606,11 +804,20 @@ public class KVStore implements AutoCloseable {
         // write cannot bypass fencing (epoch=0 writes will be rejected on
         // receive by any non-cold-boot peer).
         // ----------------------------------------------------------------
-        recover();
-
+        // Phase-3 audit fix: seed the watermark BEFORE recover() so a
+        // pre-fix ordering where truncator.start() raced recover()
+        // cannot truncate an entry that recovery was about to replay.
+        // The single-node and replication constructors already follow
+        // this order; the hybrid constructor did not.
+        // ----------------------------------------------------------------
         if (primaryEngine instanceof EnginePersistenceContract epc) {
             walWatermark.setMyAppliedSeq(epc.appliedSeq());
         }
+
+        recover();
+
+        startEngineSidecarCommitter();
+
         this.walTruncator = new WALTruncator(wal, walWatermark,
                 WALTruncator.DEFAULT_HEAD_ROOM,
                 WALTruncator.DEFAULT_TRUNCATE_INTERVAL_MS);
@@ -693,6 +900,21 @@ public class KVStore implements AutoCloseable {
                 throw new IllegalStateException(
                     "Cannot enable both legacy replication and hybrid mode");
             }
+            if (hybridConfig != null && enableSecondary) {
+                throw new IllegalStateException(
+                    "Cannot combine hybridReplication with enableSecondary: "
+                  + "hybrid mode owns its own apply path and the secondary engine "
+                  + "would be silently discarded.");
+            }
+            if (hybridConfig != null && enableHashCache) {
+                throw new IllegalStateException(
+                    "Cannot combine hybridReplication with enableHashCache: "
+                  + "hybrid mode owns its own apply path and the hash cache "
+                  + "would be silently discarded.");
+            }
+            if (hybridConfig != null) {
+                hybridConfig.validate();
+            }
             if (metricsPort < 0 || metricsPort > 65535) {
                 throw new IllegalArgumentException("Invalid metricsPort: " + metricsPort);
             }
@@ -725,9 +947,15 @@ public class KVStore implements AutoCloseable {
         if (value == null) {
             throw new IllegalArgumentException("Value cannot be null");
         }
-        // Acquire write lock so that close()/recovery can interleave
-        // cleanly. The hot path inside is handled by WriteCoordinator.
-        long stamp = gate.writeLock();
+        // Acquire READ lock so concurrent writers can fan-in and the
+        // group-commit worker can amortize them across a single fsync
+        // (the class-level StampedLock is only needed for memory
+        // visibility / ordering across ops and to keep close()
+        // exclusive with ongoing ops — see class Javadoc).
+        // Pre-fix held writeLock across the WAL appendAsync().get(),
+        // serializing all writers end-to-end and defeating group-commit
+        // batching (avgEntriesPerFsync collapsed to 1.00).
+        long stamp = gate.readLock();
         try {
             if (hybridReplicationCoordinator != null) {
                 // Phase-2 (hybrid): lease-gated write via HybridReplicationCoordinator.
@@ -744,7 +972,7 @@ public class KVStore implements AutoCloseable {
             }
             writeCoordinator.put(key, value);
         } finally {
-            gate.unlockWrite(stamp);
+            gate.unlockRead(stamp);
         }
     }
 
@@ -797,7 +1025,10 @@ public class KVStore implements AutoCloseable {
      */
     public void delete(String key) throws StorageException {
         validateKey(key);
-        long stamp = gate.writeLock();
+        // READ lock for the same reason as put() — concurrent deleters
+        // can fan into the group-commit worker; close() still
+        // excluses via gate.writeLock() (line ~1380).
+        long stamp = gate.readLock();
         try {
             if (hybridReplicationCoordinator != null) {
                 try {
@@ -809,8 +1040,37 @@ public class KVStore implements AutoCloseable {
             }
             writeCoordinator.delete(key);
         } finally {
-            gate.unlockWrite(stamp);
+            gate.unlockRead(stamp);
         }
+    }
+
+    /**
+     * Range-scan over {@code [startKey, endKey]} inclusive. Backed by
+     * {@link com.polyglotdb.engine.scan.EngineScanIterator}, which walks
+     * the WAL and is engine-agnostic.
+     *
+     * <p>Reads are <b>consistent with the WAL's truncated frontier</b>;
+     * rows that have been physically truncated by the
+     * {@link com.polyglotdb.replication.log.WALTruncator} are not visible.
+     * For benchmarking purposes (YCSB scan workload) this matches the
+     * expected behaviour: scans see exactly what {@code get()} would see,
+     * no more.
+     *
+     * <p>Closing the iterator releases any internal buffers and is
+     * mandatory if the caller wants to free resources eagerly.
+     *
+     * @param startKey inclusive lower bound, or {@code null} for unbounded
+     * @param endKey   inclusive upper bound, or {@code null} for unbounded
+     * @return iterator over matching live rows (tombstones filtered out)
+     * @throws StorageException if the scan cannot be started
+     */
+    public com.polyglotdb.engine.scan.EngineScanIterator scan(
+            String startKey, String endKey) throws StorageException {
+        if (wal == null) {
+            throw new StorageException("WAL is not initialised");
+        }
+        return com.polyglotdb.engine.scan.EngineScanIterator.overRange(
+            wal, startKey, endKey, workloadTracker);
     }
 
     /**
@@ -1083,6 +1343,18 @@ public class KVStore implements AutoCloseable {
     }
 
     /**
+     * Start the background sidecar committer that off-loads the per-write
+     * applied-seq persistence from the synchronous
+     * {@link WriteCoordinator#commitAndEvictUpToPublic} path.
+     */
+    private void startEngineSidecarCommitter() {
+        if (primaryEngine instanceof EnginePersistenceContract epc) {
+            this.engineSidecarCommitter = new com.polyglotdb.engine.EngineSidecarCommitter(epc);
+            this.engineSidecarCommitter.start();
+        }
+    }
+
+    /**
      * Validate that a key is not null or empty.
      *
      * @param key the key to validate
@@ -1125,8 +1397,38 @@ public class KVStore implements AutoCloseable {
     private void doClose() {
         logger.info("Closing KVStore at: {}", dataDir);
 
-        // Stop the truncator BEFORE anything else so a final truncation pass
-        // doesn't race the engine close. close() is idempotent.
+        // Phase-3 audit fix: stop the data-plane peer connections FIRST
+        // so no NEW outbound PUSHes are scheduled. Then stop the
+        // replication manager (drains per-peer queues + scheduler).
+        // Then stop the WAL truncator (it can no longer observe new
+        // acks since the data plane is down, so the watermark is
+        // quiescent). Then close the control plane. Then engines +
+        // WAL.
+        //
+        // Pre-fix ordering was: truncator → peerConnManager → control
+        // plane → replicationManager. The truncator's last tick
+        // could observe a watermark that had been updated by a
+        // replication ack arriving AFTER peerConnectionManager.stop()
+        // (race), and would compute a truncate floor that lost entries
+        // a peer still needed. Post-fix: peerConnections stop first,
+        // so no more acks; truncator stops next, with a quiescent
+        // watermark; the rest follows.
+        if (peerConnectionManager != null) {
+            try {
+                peerConnectionManager.stop();
+            } catch (Exception e) {
+                logger.warn("Error stopping PeerConnectionManager", e);
+            }
+        }
+        if (replicationManager != null) {
+            try {
+                replicationManager.stop();
+            } catch (Exception e) {
+                logger.warn("Error stopping ReplicationManager", e);
+            }
+        }
+        // Stop the truncator AFTER the replication manager so the
+        // watermark is quiescent.
         if (walTruncator != null) {
             try {
                 walTruncator.close();
@@ -1143,12 +1445,9 @@ public class KVStore implements AutoCloseable {
             syncWorker.stop();
         }
 
-        if (peerConnectionManager != null) {
-            peerConnectionManager.stop();
-        }
-        // Phase-2 (hybrid) close ordering: stop the control plane BEFORE the
-        // data plane so any in-flight PUSHes have already landed, and no new
-        // epoch transitions race against the replication manager shutdown.
+        // Phase-2 (hybrid) close ordering: stop the control plane
+        // AFTER the data plane so no epoch transitions race against
+        // the replication manager shutdown.
         if (leaderElectionService != null) {
             try {
                 leaderElectionService.close();
@@ -1156,8 +1455,9 @@ public class KVStore implements AutoCloseable {
                 logger.warn("Error closing LeaderElectionService", e);
             }
         }
-        if (replicationManager != null) {
-            replicationManager.stop();
+
+        if (replicationExecutor != null) {
+            replicationExecutor.shutdownNow();
         }
 
         if (syncThread != null) {
@@ -1195,6 +1495,18 @@ public class KVStore implements AutoCloseable {
                 logger.info("Hash cache engine closed");
             } catch (Exception e) {
                 logger.error("Error closing hash cache engine", e);
+            }
+        }
+
+        // Stop the sidecar committer BEFORE the primary engine so its
+        // final persistAppliedSeq() on close lands against a still-open
+        // engine (RocksDB closed-before-persist would NPE on the seqMeta
+        // parent dir, etc.).
+        if (engineSidecarCommitter != null) {
+            try {
+                engineSidecarCommitter.close();
+            } catch (Exception e) {
+                logger.warn("Error closing EngineSidecarCommitter", e);
             }
         }
 
