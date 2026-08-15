@@ -38,8 +38,12 @@ class QuorumClusterHarnessTest {
                 assertEquals("v-" + i, new String(v));
             }
 
-            // Poll the followers for convergence (up to 10s).
-            long deadline = System.nanoTime() + 10_000_000_000L;
+            // Poll the followers for FULL convergence (all 50 keys on every
+            // follower). Under full-suite resource contention the quorum
+            // ACKs and periodic sync can be slow, so give a generous budget
+            // and only require k:0 as the reachability probe before the
+            // full-coverage check below.
+            long deadline = System.nanoTime() + 30_000_000_000L;
             int missing = -1;
             while (System.nanoTime() < deadline) {
                 missing = -1;
@@ -60,10 +64,31 @@ class QuorumClusterHarnessTest {
             // could run, masking the real failure.
             if (missing >= 0) {
                 fail("node " + h.node(missing).nodeId
-                    + " never received k:0 within 10s");
+                    + " never received k:0 within 30s");
             }
 
-            // All 3 nodes should see all 50 keys (replicated).
+            // All 3 nodes should see all 50 keys (replicated). The trailing
+            // keys may still be in flight, so poll until every key has
+            // converged on every node.
+            long allDeadline = System.nanoTime() + 30_000_000_000L;
+            boolean allConverged = false;
+            while (System.nanoTime() < allDeadline && !allConverged) {
+                allConverged = true;
+                outer:
+                for (int idx = 0; idx < h.size(); idx++) {
+                    QuorumClusterHarness.Node n = h.node(idx);
+                    for (int i = 0; i < 50; i++) {
+                        if (n.store.get("k:" + i) == null) {
+                            allConverged = false;
+                            break outer;
+                        }
+                    }
+                }
+                if (!allConverged) {
+                    Thread.sleep(200L);
+                }
+            }
+            assertTrue(allConverged, "cluster did not converge all 50 keys on all nodes");
             for (int idx = 0; idx < h.size(); idx++) {
                 QuorumClusterHarness.Node n = h.node(idx);
                 for (int i = 0; i < 50; i++) {

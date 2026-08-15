@@ -840,7 +840,8 @@ public class ReplicationManagerImpl implements ReplicationManager {
                 state.peerId(), state.state(), state.lastAcked(), currentLocalSeq, leaderEpoch);
 
         if (state.state() == ReplicationState.PULL_REPAIR ||
-            state.state() == ReplicationState.FAILED) {
+            state.state() == ReplicationState.FAILED ||
+            state.state() == ReplicationState.STALE_RESYNC) {
             return;
         }
 
