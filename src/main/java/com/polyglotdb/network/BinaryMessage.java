@@ -32,6 +32,10 @@ public final class BinaryMessage {
     public record ErrorMessage(ErrorCode errorCode, String message) {}
     public record HelloMessage(String sourceNodeId) {}
     public record StalePeerNotice(String sourceNodeId, long floorSeq) {}
+    public record SnapshotRequest(String sourceNodeId, long floorSeq) {}
+    public record SnapshotChunk(String sourceNodeId, int transferId, String fileName,
+                                int chunkIndex, int totalChunks, byte[] payload) {}
+    public record SnapshotDone(String sourceNodeId, int transferId, int totalFiles, long appliedSeq) {}
 
     public static MessageType getMessageType(byte[] frame) {
         // PRE-PR-9: the indexed read at offset 5 was assumed safe; on a
@@ -354,6 +358,154 @@ public final class BinaryMessage {
         long floorSeq = buf.getLong();
 
         return new StalePeerNotice(sourceNodeId, floorSeq);
+    }
+
+    public static byte[] encodeSnapshotRequest(String sourceNodeId, long floorSeq) {
+        byte[] sourceIdBytes = sourceNodeId.getBytes(UTF_8);
+        int sourceIdLen = sourceIdBytes.length;
+        int payloadLength = 2 + sourceIdLen + 8;
+
+        byte[] frame = new byte[HEADER_SIZE + payloadLength + FOOTER_SIZE];
+        ByteBuffer buf = ByteBuffer.wrap(frame);
+
+        buf.putInt(MAGIC);
+        buf.put(VERSION);
+        buf.put(MessageType.SNAPSHOT_REQUEST.getCode());
+        buf.put((byte) 0);
+        buf.put((byte) 0);
+        buf.putInt(payloadLength);
+
+        buf.putShort((short) sourceIdLen);
+        buf.put(sourceIdBytes);
+        buf.putLong(floorSeq);
+
+        int crc = computeCrc(frame, payloadLength);
+        buf.putInt(frame.length - 4, crc);
+
+        return frame;
+    }
+
+    public static SnapshotRequest decodeSnapshotRequest(byte[] frame) {
+        validateFrame(frame, MessageType.SNAPSHOT_REQUEST);
+
+        ByteBuffer buf = ByteBuffer.wrap(frame, HEADER_SIZE, frame.length - HEADER_SIZE - FOOTER_SIZE);
+
+        short sourceIdLen = buf.getShort();
+        byte[] sourceIdBytes = new byte[sourceIdLen];
+        buf.get(sourceIdBytes);
+        String sourceNodeId = new String(sourceIdBytes, UTF_8);
+
+        long floorSeq = buf.getLong();
+
+        return new SnapshotRequest(sourceNodeId, floorSeq);
+    }
+
+    public static byte[] encodeSnapshotChunk(String sourceNodeId, int transferId,
+                                             String fileName, int chunkIndex,
+                                             int totalChunks, byte[] payload) {
+        byte[] sourceIdBytes = sourceNodeId.getBytes(UTF_8);
+        int sourceIdLen = sourceIdBytes.length;
+        byte[] fileNameBytes = fileName.getBytes(UTF_8);
+        int fileNameLen = fileNameBytes.length;
+        int payloadLength = 2 + sourceIdLen + 4 + 2 + fileNameLen + 4 + 4 + 4 + payload.length;
+
+        byte[] frame = new byte[HEADER_SIZE + payloadLength + FOOTER_SIZE];
+        ByteBuffer buf = ByteBuffer.wrap(frame);
+
+        buf.putInt(MAGIC);
+        buf.put(VERSION);
+        buf.put(MessageType.SNAPSHOT_CHUNK.getCode());
+        buf.put((byte) 0);
+        buf.put((byte) 0);
+        buf.putInt(payloadLength);
+
+        buf.putShort((short) sourceIdLen);
+        buf.put(sourceIdBytes);
+        buf.putInt(transferId);
+        buf.putShort((short) fileNameLen);
+        buf.put(fileNameBytes);
+        buf.putInt(chunkIndex);
+        buf.putInt(totalChunks);
+        buf.putInt(payload.length);
+        buf.put(payload);
+
+        int crc = computeCrc(frame, payloadLength);
+        buf.putInt(frame.length - 4, crc);
+
+        return frame;
+    }
+
+    public static SnapshotChunk decodeSnapshotChunk(byte[] frame) {
+        validateFrame(frame, MessageType.SNAPSHOT_CHUNK);
+
+        ByteBuffer buf = ByteBuffer.wrap(frame, HEADER_SIZE, frame.length - HEADER_SIZE - FOOTER_SIZE);
+
+        short sourceIdLen = buf.getShort();
+        byte[] sourceIdBytes = new byte[sourceIdLen];
+        buf.get(sourceIdBytes);
+        String sourceNodeId = new String(sourceIdBytes, UTF_8);
+
+        int transferId = buf.getInt();
+        short fileNameLen = buf.getShort();
+        byte[] fileNameBytes = new byte[fileNameLen];
+        buf.get(fileNameBytes);
+        String fileName = new String(fileNameBytes, UTF_8);
+
+        int chunkIndex = buf.getInt();
+        int totalChunks = buf.getInt();
+        int payloadLen = buf.getInt();
+        if (payloadLen < 0) {
+            throw new MessageException("Invalid snapshot chunk length: " + payloadLen);
+        }
+        byte[] payload = new byte[payloadLen];
+        buf.get(payload);
+
+        return new SnapshotChunk(sourceNodeId, transferId, fileName,
+                chunkIndex, totalChunks, payload);
+    }
+
+    public static byte[] encodeSnapshotDone(String sourceNodeId, int transferId, int totalFiles, long appliedSeq) {
+        byte[] sourceIdBytes = sourceNodeId.getBytes(UTF_8);
+        int sourceIdLen = sourceIdBytes.length;
+        int payloadLength = 2 + sourceIdLen + 4 + 4 + 8;
+
+        byte[] frame = new byte[HEADER_SIZE + payloadLength + FOOTER_SIZE];
+        ByteBuffer buf = ByteBuffer.wrap(frame);
+
+        buf.putInt(MAGIC);
+        buf.put(VERSION);
+        buf.put(MessageType.SNAPSHOT_DONE.getCode());
+        buf.put((byte) 0);
+        buf.put((byte) 0);
+        buf.putInt(payloadLength);
+
+        buf.putShort((short) sourceIdLen);
+        buf.put(sourceIdBytes);
+        buf.putInt(transferId);
+        buf.putInt(totalFiles);
+        buf.putLong(appliedSeq);
+
+        int crc = computeCrc(frame, payloadLength);
+        buf.putInt(frame.length - 4, crc);
+
+        return frame;
+    }
+
+    public static SnapshotDone decodeSnapshotDone(byte[] frame) {
+        validateFrame(frame, MessageType.SNAPSHOT_DONE);
+
+        ByteBuffer buf = ByteBuffer.wrap(frame, HEADER_SIZE, frame.length - HEADER_SIZE - FOOTER_SIZE);
+
+        short sourceIdLen = buf.getShort();
+        byte[] sourceIdBytes = new byte[sourceIdLen];
+        buf.get(sourceIdBytes);
+        String sourceNodeId = new String(sourceIdBytes, UTF_8);
+
+        int transferId = buf.getInt();
+        int totalFiles = buf.getInt();
+        long appliedSeq = buf.getLong();
+
+        return new SnapshotDone(sourceNodeId, transferId, totalFiles, appliedSeq);
     }
 
     private static int computeCrc(byte[] frame, int payloadLength) {

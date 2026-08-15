@@ -117,6 +117,9 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
     private final ThreadLocal<ByteBuffer> keyDirectBuffer = ThreadLocal
         .withInitial(() -> ByteBuffer.allocateDirect(1024));
 
+    private final ThreadLocal<ByteBuffer> valueDirectBuffer = ThreadLocal
+        .withInitial(() -> ByteBuffer.allocateDirect(4096));
+
     /**
      * Wrap {@code keyBytes} into a direct ByteBuffer sized to the key.
      * Reuses the thread-local scratch buffer when it fits; otherwise
@@ -132,13 +135,9 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
             buf = ByteBuffer.allocateDirect(newSize);
             keyDirectBuffer.set(buf);
         }
-        buf.position(0);
-        buf.limit(len);
-        for (int i = 0; i < len; i++) {
-            buf.put(i, keyBytes[i]);
-        }
-        buf.position(0);
-        buf.limit(len);
+        buf.clear();
+        buf.put(keyBytes);
+        buf.flip();
         return buf;
     }
 
@@ -155,18 +154,15 @@ public class LMDBEngine implements StorageEngine, EnginePersistenceContract {
             // scratch we know is direct.
             return ByteBuffer.allocateDirect(1).position(0).limit(0);
         }
-        ByteBuffer buf = keyDirectBuffer.get();
+        ByteBuffer buf = valueDirectBuffer.get();
         if (buf.capacity() < len) {
-            int newSize = Math.max(1024, Integer.highestOneBit(len) << 1);
+            int newSize = Math.max(4096, Integer.highestOneBit(len) << 1);
             buf = ByteBuffer.allocateDirect(newSize);
-            keyDirectBuffer.set(buf);
+            valueDirectBuffer.set(buf);
         }
-        buf.position(0);
-        for (int i = 0; i < len; i++) {
-            buf.put(i, value[i]);
-        }
-        buf.position(0);
-        buf.limit(len);
+        buf.clear();
+        buf.put(value);
+        buf.flip();
         return buf;
     }
 

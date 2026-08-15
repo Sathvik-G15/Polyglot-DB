@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,7 +55,7 @@ final class WALShard {
 
     private final String owner;
     private final Path path;
-    private final FileChannel channel;
+    private volatile FileChannel channel;
     private final java.util.concurrent.locks.ReadWriteLock structureLock =
             new java.util.concurrent.locks.ReentrantReadWriteLock();
     private final java.util.ArrayList<WALEntry> entriesCache =
@@ -407,16 +408,35 @@ final class WALShard {
             }
             cachedFloor = floor;
 
+            // BUG-2 FIX: atomic rename-rewrite. Write surviving entries
+            // to a temp file, fsync it, then atomically move it over the
+            // original. A crash at any point leaves either the old file
+            // (pre-truncate) or the new file (post-truncate) intact —
+            // never a zero-length file.
             try {
-                channel.position(0);
-                channel.truncate(0);
-                byte[] header = WALSerializer.writeFileHeader();
-                channel.write(ByteBuffer.wrap(header));
-                if (!entriesCache.isEmpty()) {
-                    byte[] payload = WALSerializer.serializeBatch(entriesCache);
-                    channel.write(ByteBuffer.wrap(payload));
+                Path tmpPath = path.resolveSibling(path.getFileName() + ".tmp");
+                try (FileChannel tmpChannel = FileChannel.open(tmpPath,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING)) {
+                    byte[] header = WALSerializer.writeFileHeader();
+                    tmpChannel.write(ByteBuffer.wrap(header));
+                    if (!entriesCache.isEmpty()) {
+                        byte[] payload = WALSerializer.serializeBatch(entriesCache);
+                        tmpChannel.write(ByteBuffer.wrap(payload));
+                    }
+                    tmpChannel.force(true);
                 }
-                channel.force(true);
+                // BUG-2 FIX (Windows compat): Close open channel before replacing the file.
+                channel.close();
+                Files.move(tmpPath, path,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+                // Reopen the channel on the new file.
+                channel = FileChannel.open(path,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.READ,
+                        StandardOpenOption.WRITE);
             } catch (IOException e) {
                 throw new WALException("Failed to rewrite shard " + owner + " during truncate", e);
             }
@@ -516,7 +536,14 @@ final class WALShard {
                 newEntries.addAll(batch);
             }
         } catch (IOException e) {
-            logger.warn("Shard[{}] I/O error during recovery: {}", owner, e.getMessage());
+            // BUG-19 FIX: escalate I/O errors during recovery to ERROR and
+            // throw, so the WAL constructor fails-fast instead of silently
+            // accepting a partially-recovered shard.
+            logger.error("Shard[{}] I/O error during recovery at entry {}: {}",
+                    owner, newEntries.size(), e.getMessage());
+            throw new WALException(
+                    "Shard[" + owner + "] recovery aborted: I/O error after "
+                    + newEntries.size() + " entries", e);
         }
         entriesCache.addAll(newEntries);
         for (WALEntry e : newEntries) {
@@ -607,35 +634,11 @@ final class WALShard {
         }
         void start() {
             executor.submit(this::runLoop);
-            if (periodicSyncIntervalMs > 0L) {
-                periodicSyncer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-                    Thread t = new Thread(r, "wal-periodic-sync-" + owner);
-                    t.setDaemon(true);
-                    return t;
-                });
-                periodicSyncer.scheduleAtFixedRate(() -> {
-                    try {
-                        final java.util.concurrent.locks.Lock w = structureLock.writeLock();
-                        w.lock();
-                        try {
-                            if (!closed) {
-                                long t0 = System.nanoTime();
-                                channel.force(true);
-                                long fsyncNanos = System.nanoTime() - t0;
-                                fsyncCount.incrementAndGet();
-                                if (fsyncNanos > worstFsyncNanos.get()) {
-                                    worstFsyncNanos.set(fsyncNanos);
-                                }
-                            }
-                        } finally {
-                            w.unlock();
-                        }
-                    } catch (Exception e) {
-                        logger.warn("Shard[{}] periodic fsync failed: {}", owner, e.getMessage());
-                    }
-                }, periodicSyncIntervalMs, periodicSyncIntervalMs,
-                        java.util.concurrent.TimeUnit.MILLISECONDS);
-            }
+            // BUG-8 FIX: delegate to the idempotent startPeriodicSyncerIfNeeded()
+            // instead of unconditionally creating a new ScheduledExecutorService.
+            // This prevents duplicate periodicSyncer threads when
+            // attachReplicationManager() is called before start().
+            startPeriodicSyncerIfNeeded();
         }
         CompletableFuture<Long> enqueue(PendingTemplate t) {
             synchronized (pending) {

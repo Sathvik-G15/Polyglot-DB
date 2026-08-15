@@ -220,27 +220,33 @@ public class WAL implements AutoCloseable {
         return append(operation, origin, key, value, WALEntry.DEFAULT_EPOCH);
     }
 
-    public synchronized long append(OperationType operation,
+    public long append(OperationType operation,
                                     WALAppendBus.Origin origin,
                                     String key,
                                     byte[] value,
                                     long leaderEpoch) throws WALException {
-        checkNotClosed();
-        if (origin == null) origin = WALAppendBus.Origin.ALL;
-        if (leaderEpoch < 0L) {
-            throw new IllegalArgumentException("leaderEpoch cannot be negative");
+        // BUG-22 FIX: collect entry under monitor, publish OUTSIDE to avoid
+        // holding the WAL lock while bus listeners execute (deadlock risk if
+        // a listener calls back into WAL).
+        WALEntry entry;
+        long seq;
+        WALAppendBus.Origin effectiveOrigin;
+        synchronized (this) {
+            checkNotClosed();
+            effectiveOrigin = (origin == null) ? WALAppendBus.Origin.ALL : origin;
+            if (leaderEpoch < 0L) {
+                throw new IllegalArgumentException("leaderEpoch cannot be negative");
+            }
+            String src = (effectiveOrigin == WALAppendBus.Origin.REPLICATED && key != null)
+                    ? sourceForReplicatedKey(effectiveOrigin) : localNodeId;
+            seq = nextSeq(src);
+            entry = new WALEntry(seq, operation, key, value,
+                    System.nanoTime(), src, leaderEpoch);
+            pickShard(src).appendSyncBatch(List.of(entry));
+            bumpLastSeen(src, seq);
         }
-        String src = (origin == WALAppendBus.Origin.REPLICATED && key != null)
-                ? sourceForReplicatedKey(origin) : localNodeId;
-        // Local node always stamps its own id; replicated writes carry the
-        // caller's sourceNodeId (caller is responsible for stamping
-        // WALEntry directly via appendBatch).
-        long seq = nextSeq(src);
-        WALEntry entry = new WALEntry(seq, operation, key, value,
-                System.nanoTime(), src, leaderEpoch);
-        pickShard(src).appendSyncBatch(List.of(entry));
-        bumpLastSeen(src, seq);
-        publishAfterSync(origin, List.of(entry));
+        // BUG-22 FIX: publish after releasing the WAL monitor.
+        publishAfterSync(effectiveOrigin, List.of(entry));
         return seq;
     }
 
@@ -289,7 +295,14 @@ public class WAL implements AutoCloseable {
         final String keyFinal = key;
         final byte[] valueFinal = value;
         final long epochFinal = leaderEpoch;
-        long seq = nextSeq(src);
+        // BUG-1 FIX: acquire the WAL monitor around nextSeq so the seq
+        // allocator is serialized with the synchronous append() path.
+        // Only the allocation is synchronized — the shard enqueue and
+        // fsync run outside the monitor for full async throughput.
+        long seq;
+        synchronized (this) {
+            seq = nextSeq(src);
+        }
         CompletableFuture<Long> f = pickShard(src).enqueueAsync(operation, origin, key, value, leaderEpoch, seq);
         // After fsync completes, mirror the seq into lastSeenPerSource AND
         // fire the bus (same contract as the legacy synchronous path —
@@ -328,48 +341,54 @@ public class WAL implements AutoCloseable {
         appendBatch(entries, WALAppendBus.Origin.ALL);
     }
 
-    public synchronized void appendBatch(List<WALEntry> entries,
+    public void appendBatch(List<WALEntry> entries,
                                          WALAppendBus.Origin origin) throws WALException {
-        checkNotClosed();
-        if (entries == null || entries.isEmpty()) return;
+        // BUG-22 FIX: collect entries under monitor, publish OUTSIDE.
+        WALAppendBus.Origin effectiveOrigin;
+        synchronized (this) {
+            checkNotClosed();
+            if (entries == null || entries.isEmpty()) return;
+            effectiveOrigin = (origin == null) ? WALAppendBus.Origin.ALL : origin;
 
-        int payloadSize = WALSerializer.calculatePayloadSize(entries);
-        if (payloadSize > WALShard.MAX_BATCH_SIZE) {
-            throw new WALException("Batch too large: " + payloadSize + " bytes");
-        }
+            int payloadSize = WALSerializer.calculatePayloadSize(entries);
+            if (payloadSize > WALShard.MAX_BATCH_SIZE) {
+                throw new WALException("Batch too large: " + payloadSize + " bytes");
+            }
 
-        // Route each entry to the appropriate shard by source-id, then
-        // per-shard write. We hold no global lock here — each shard's
-        // write is independent and serialised within the shard.
-        Map<WALShard, List<WALEntry>> byShard = new HashMap<>();
-        for (WALEntry e : entries) {
-            String src = e.sourceNodeId();
-            WALShard shard;
-            if (src.equals(localNodeId)) {
-                shard = pickLocalShardByThread();
-            } else {
-                synchronized (remoteShards) {
-                    shard = remoteShards.computeIfAbsent(src, sid -> {
-                        Path rp = remoteShardPath(sid);
-                        try {
-                            return new WALShard(sid, rp,
-                                    DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
-                                    DEFAULT_GROUP_COMMIT_BATCH_SIZE);
-                        } catch (WALException e1) {
-                            throw new RuntimeException(e1);
-                        }
-                    });
+            // Route each entry to the appropriate shard by source-id, then
+            // per-shard write. We hold no global lock here — each shard's
+            // write is independent and serialised within the shard.
+            Map<WALShard, List<WALEntry>> byShard = new HashMap<>();
+            for (WALEntry e : entries) {
+                String src = e.sourceNodeId();
+                WALShard shard;
+                if (src.equals(localNodeId)) {
+                    shard = pickLocalShardByThread();
+                } else {
+                    synchronized (remoteShards) {
+                        shard = remoteShards.computeIfAbsent(src, sid -> {
+                            Path rp = remoteShardPath(sid);
+                            try {
+                                return new WALShard(sid, rp,
+                                        DEFAULT_GROUP_COMMIT_WINDOW_MICROS,
+                                        DEFAULT_GROUP_COMMIT_BATCH_SIZE);
+                            } catch (WALException e1) {
+                                throw new RuntimeException(e1);
+                            }
+                        });
+                    }
+                }
+                byShard.computeIfAbsent(shard, k -> new ArrayList<>()).add(e);
+            }
+            for (Map.Entry<WALShard, List<WALEntry>> ent : byShard.entrySet()) {
+                ent.getKey().appendSyncBatch(ent.getValue());
+                for (WALEntry e : ent.getValue()) {
+                    bumpLastSeen(e.sourceNodeId(), e.sequenceNumber());
                 }
             }
-            byShard.computeIfAbsent(shard, k -> new ArrayList<>()).add(e);
         }
-        for (Map.Entry<WALShard, List<WALEntry>> ent : byShard.entrySet()) {
-            ent.getKey().appendSyncBatch(ent.getValue());
-            for (WALEntry e : ent.getValue()) {
-                bumpLastSeen(e.sourceNodeId(), e.sequenceNumber());
-            }
-        }
-        publishAfterSync(origin, entries);
+        // BUG-22 FIX: publish after releasing the WAL monitor.
+        publishAfterSync(effectiveOrigin, entries);
     }
 
     private Path remoteShardPath(String sourceId) {
@@ -401,15 +420,19 @@ public class WAL implements AutoCloseable {
         try {
             Path tmp = checkpointPath.resolveSibling("checkpoint.tmp");
             String seqStr = String.valueOf(confirmedSequence);
+            // BUG-17 FIX: compute CRC over the full payload (head + CRC hex)
+            // using a two-pass scheme. First pass builds the content with a
+            // placeholder CRC, second pass computes the real CRC over that
+            // content and replaces the placeholder.
+            String prefix = "version=1\u0001seq=" + seqStr + "\u0001len=" + seqStr.length() + "\u0001crc=";
+            String placeholder = prefix + "00000000";
             java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-            String head = "version=1\u0001seq=" + seqStr + "\u0001len=" + seqStr.length() + "\u0001crc=";
-            byte[] headBytes = head.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            crc.update(headBytes);
-            byte[] tailBytes = String.format("%08x%n", (int) crc.getValue())
+            byte[] fullBytes = placeholder.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            crc.update(fullBytes);
+            String crcHex = String.format("%08x", (int) crc.getValue());
+            String finalContent = prefix + crcHex;
+            byte[] payload = (finalContent + System.lineSeparator())
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            byte[] payload = new byte[headBytes.length + tailBytes.length];
-            System.arraycopy(headBytes, 0, payload, 0, headBytes.length);
-            System.arraycopy(tailBytes, 0, payload, headBytes.length, tailBytes.length);
 
             Files.write(tmp, payload);
             try (RandomAccessFile raf = new RandomAccessFile(tmp.toFile(), "rw")) {
@@ -455,7 +478,7 @@ public class WAL implements AutoCloseable {
             String headTail = "\u0001crc=";
             int idx = content.indexOf(headTail);
             if (idx < 0) return null;
-            String head = content.substring(0, idx + headTail.length());
+            String prefix = content.substring(0, idx + headTail.length());
             String tail = content.substring(idx + headTail.length()).trim();
             int tokEnd = tail.length();
             int tokStart = tail.lastIndexOf(' ', tokEnd - 1);
@@ -465,12 +488,15 @@ public class WAL implements AutoCloseable {
             int expected;
             try { expected = Integer.parseUnsignedInt(crcHex, 16); }
             catch (NumberFormatException nfe) { return null; }
+            // BUG-17 FIX: verify CRC over the full payload (prefix + placeholder)
+            // matching the two-pass scheme used in markCheckpoint.
+            String fullForCrc = prefix + "00000000";
             java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-            crc.update(head.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            crc.update(fullForCrc.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             if (((int) crc.getValue()) != expected) return null;
-            int seqStart = head.indexOf("seq=");
+            int seqStart = prefix.indexOf("seq=");
             if (seqStart < 0) return null;
-            String rest = head.substring(seqStart + "seq=".length());
+            String rest = prefix.substring(seqStart + "seq=".length());
             int seqEnd = rest.indexOf('\u0001');
             if (seqEnd < 0) return null;
             return Long.parseLong(rest.substring(0, seqEnd));
@@ -573,6 +599,21 @@ public class WAL implements AutoCloseable {
     }
 
     /**
+     * Advance the recorded last-seen sequence for a source without appending
+     * an entry. Used by snapshot install: after replacing the local engine
+     * with a peer checkpoint that already contains all data up to
+     * {@code seq}, the WAL's per-source high-watermark must be bumped to
+     * {@code seq} so the next PUSH from that peer (starting at
+     * {@code seq+1}) is not misread as a divergence gap.
+     *
+     * <p>Idempotent: calling with a sequence not greater than the current
+     * high-watermark is a no-op (see {@link #bumpLastSeen}).
+     */
+    public void advanceLastSeen(String sourceId, long seq) {
+        bumpLastSeen(sourceId, seq);
+    }
+
+    /**
      * Returns the minimum sequence number still retained across all shards.
      *
      * <p>Reads each shard's {@code cachedFloor}, which is advanced by
@@ -615,7 +656,9 @@ public class WAL implements AutoCloseable {
     }
 
     public int truncateShardBelow(String sourceId, long floor) throws WALException {
-        WALShard s;
+        // BUG-7 FIX: copy remoteShards values under the lock, then truncate
+        // outside — so sync() iterating remoteShards under its own lock
+        // cannot see a ConcurrentModificationException.
         if (sourceId.equals(localNodeId)) {
             // Truncate all local shards (each shard's cache may have entries
             // below floor).
@@ -625,6 +668,7 @@ public class WAL implements AutoCloseable {
             }
             return total;
         }
+        WALShard s;
         synchronized (remoteShards) {
             s = remoteShards.get(sourceId);
         }
@@ -715,6 +759,9 @@ public class WAL implements AutoCloseable {
         }
         closed = true;
         this.appendBus = null;
+        // BUG-23 FIX: clear the thread-local shard index to avoid stale
+        // references if the WAL instance is recreated on a pooled thread.
+        threadLocalShardIdx.remove();
         logger.info("WAL closed at: {}", walPath);
     }
 

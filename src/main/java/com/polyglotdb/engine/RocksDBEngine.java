@@ -55,12 +55,14 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
 
     // Configuration options for RocksDB - controls behavior like compression,
     // memtable size, background threads. Must be closed to release native memory.
-    private final Options options;
+    // Non-final so snapshot install (reopenAfterInstall) can recreate them after
+    // close() released the native resources.
+    private Options options;
 
     // Write options with WAL disabled - passed to every put/delete call.
     // Disabling WAL avoids double write amplification (see class javadoc above).
-    // Must be closed to release native memory.
-    private final WriteOptions writeOptions;
+    // Must be closed to release native memory. Non-final for the same reason.
+    private WriteOptions writeOptions;
 
     // Path where RocksDB stores its data files (SST files, manifest, etc.)
     private final Path dbPath;
@@ -153,15 +155,7 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         // setBlockBasedTableConfig: Bloom filter (10 bits/key) + LRU block
         // cache sized dynamically from maxMemory. Phase-1 had no filter and
         // small/block-cache settings; Phase-4 corrects both.
-        int maxBackground = Math.max(4, Runtime.getRuntime().availableProcessors() - 1);
-        this.options = new Options()
-                .setCreateIfMissing(true) // create DB if it doesn't exist
-                .setWriteBufferSize(256 * 1024 * 1024) // 256MB memtable size
-                .setMaxBackgroundJobs(maxBackground)
-                .setMaxOpenFiles(65536) // max open file descriptors
-                .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                .setMaxWriteBufferNumber(3)
-                .setTableFormatConfig(buildBlockBasedTableConfig());
+        this.options = buildOptions();
 
         // Create WriteOptions with WAL disabled.
         //
@@ -175,11 +169,7 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
         // because we call flush() before evicting WAL entries (see class javadoc).
         //
         // setDisableWAL(true): Disables the RocksDB internal WAL for these writes.
-        // The memtable still buffers writes, but they're not written to a separate
-        // WAL file. This means a crash would lose all memtable data not yet flushed.
-        // That's OK because our WAL replay will recover them on restart.
-        this.writeOptions = new WriteOptions()
-                .setDisableWAL(true);
+        this.writeOptions = buildWriteOptions();
 
         try {
             // Open the RocksDB database at the specified path with our options.
@@ -431,7 +421,7 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
      * @param targetDir directory where the snapshot SST files will be placed
      * @throws StorageException if checkpoint creation fails or engine is closed
      */
-    public void createCheckpoint(Path targetDir) throws StorageException {
+    public synchronized void createCheckpoint(Path targetDir) throws StorageException {
         checkNotClosed();
         if (targetDir == null) {
             throw new StorageException("targetDir cannot be null");
@@ -498,9 +488,31 @@ public class RocksDBEngine implements StorageEngine, EnginePersistenceContract {
             // Defensive: only allow this when the engine was closed.
             close();
         }
+        // close() released the native resources for options/writeOptions.
+        // Recreate them before reopening — otherwise RocksDB.open() would
+        // reuse closed native handles.
+        this.options = buildOptions();
+        this.writeOptions = buildWriteOptions();
         openInternal(dbPath);
         closed = false;
         logger.info("RocksDBEngine reopened at {}", dbPath);
+    }
+
+    private Options buildOptions() {
+        int maxBackground = Math.max(4, Runtime.getRuntime().availableProcessors() - 1);
+        return new Options()
+                .setCreateIfMissing(true) // create DB if it doesn't exist
+                .setWriteBufferSize(256 * 1024 * 1024) // 256MB memtable size
+                .setMaxBackgroundJobs(maxBackground)
+                .setMaxOpenFiles(65536) // max open file descriptors
+                .setCompressionType(CompressionType.LZ4_COMPRESSION)
+                .setMaxWriteBufferNumber(3)
+                .setTableFormatConfig(buildBlockBasedTableConfig());
+    }
+
+    private WriteOptions buildWriteOptions() {
+        return new WriteOptions()
+                .setDisableWAL(true);
     }
 
     private void openInternal(Path path) throws StorageException {

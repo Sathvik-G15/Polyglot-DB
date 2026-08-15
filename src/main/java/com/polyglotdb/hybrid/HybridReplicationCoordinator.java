@@ -55,28 +55,14 @@ public class HybridReplicationCoordinator {
         String currentLeaderId();
 
         /**
-         * Architectural fix HRC-1: atomic lease + epoch + leader-id snapshot.
+         * Architectural fix HRC-1 (BUG-14): atomic lease + epoch + leader-id snapshot.
          *
-         * <p>Pre-fix, {@link #executeWrite} called {@link #ownsLease()} and
-         * {@link #currentEpoch()} as TWO separate reads with no atomicity
-         * guarantee. Between them, the control plane could lose leadership
-         * AND advance the epoch, leaving the local appending-node with:
-         *   - a stale "lease held" claim, and
-         *   - a freshly-bumped epoch (now belonging to a different leader).
-         * The resulting WAL/PUSH would have carried the new epoch from a
-         * non-leader, defeating the data-plane fence at the very moment
-         * architectural correctness demands it.
-         *
-         * <p>This default implementation of the snapshot is unconditionally
-         * safe: it's serialised through the {@code Monitor}-style default
-         * (returns whatever the three calls return when invoked together).
-         * Concrete implementations in {@link LeaderElectionService} are
-         * expected to override with their own internal atomic path.
+         * <p>Implementations MUST provide an atomic snapshot of lease status,
+         * current epoch, and current leader ID. Concrete implementations in
+         * {@link LeaderElectionService} produce this from a single consistent view
+         * of the state machine.
          */
-        default LeaderSnapshot snapshot() {
-            LeaseStatus status = ownsLease() ? LeaseStatus.HELD : LeaseStatus.LOST;
-            return new LeaderSnapshot(status, currentEpoch(), currentLeaderId());
-        }
+        LeaderSnapshot snapshot();
     }
 
     /** Lease status reported by the snapshot. */

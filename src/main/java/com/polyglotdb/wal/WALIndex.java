@@ -254,10 +254,18 @@ public class WALIndex {
     /**
      * Remove all entries from the index and reset the counter.
      * Used during recovery or test teardown.
+     *
+     * <p>BUG-18 FIX: synchronize on {@code byKey} to match the locking
+     * protocol used by {@link #put} and {@link #evictUpToSequence}.
+     * Without this, a concurrent {@code put} could insert between
+     * {@code byKey.clear()} and {@code count.set(0)}, leaving the
+     * counter permanently inconsistent with the actual map size.
      */
     public void clear() {
-        byKey.clear();
-        bySeq.clear();
-        count.set(0);
+        synchronized (byKey) {
+            byKey.clear();
+            bySeq.clear();
+            count.set(0);
+        }
     }
 }

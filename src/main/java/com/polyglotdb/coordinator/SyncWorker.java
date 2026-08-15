@@ -103,6 +103,11 @@ public class SyncWorker implements Runnable {
      * Set to false by {@link #stop()} to request shutdown.
      */
     private volatile boolean running = true;
+    private volatile com.polyglotdb.wal.WALIndex walIndex;
+
+    public void setWalIndex(com.polyglotdb.wal.WALIndex walIndex) {
+        this.walIndex = walIndex;
+    }
 
     /**
      * Sequence number of the last entry successfully synced to the target engine.
@@ -284,7 +289,7 @@ public class SyncWorker implements Runnable {
             }
         }
 
-        while (running || !queue.isEmpty()) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             try {
                 // Drain up to BATCH_SIZE entries only if buffer is empty
                 if (batchBuffer.isEmpty()) {
@@ -315,6 +320,9 @@ public class SyncWorker implements Runnable {
                     if (syncCheckpoint != null) {
                         syncCheckpoint.writeCheckpoint(lastSeq);
                     }
+                    if (walIndex != null) {
+                        walIndex.evictUpToSequence(lastSeq);
+                    }
                     consecutiveFailures = 0;
 
                     batchBuffer.clear(); // Clear so next iteration drains new entries
@@ -324,6 +332,9 @@ public class SyncWorker implements Runnable {
                                 name, totalSynced, batches, failedCount.get(), lastSyncedSequence.get());
                     }
                 } else {
+                    if (!running || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
                     int entriesInBatch = batchBuffer.size();
                     consecutiveFailures++;
                     failedCount.addAndGet(entriesInBatch);

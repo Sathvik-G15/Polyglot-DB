@@ -8,7 +8,10 @@ public enum MessageType {
     ACK((byte) 4),
     ERROR((byte) 5),
     HELLO_ACK((byte) 6),
-    STALE_PEER_NOTICE((byte) 7);
+    STALE_PEER_NOTICE((byte) 7),
+    SNAPSHOT_REQUEST((byte) 8),
+    SNAPSHOT_CHUNK((byte) 9),
+    SNAPSHOT_DONE((byte) 10);
 
     private final byte code;
 

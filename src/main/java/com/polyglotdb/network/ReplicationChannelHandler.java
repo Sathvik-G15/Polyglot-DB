@@ -60,7 +60,8 @@ public class ReplicationChannelHandler extends SimpleChannelInboundHandler<byte[
             switch (type) {
                 case HELLO      -> handleHello(ctx, frame);
                 case HELLO_ACK  -> handleHelloAck(ctx, frame);
-                case PUSH, PULL_REQUEST, PULL_RESPONSE, ACK, ERROR, STALE_PEER_NOTICE -> {
+                case PUSH, PULL_REQUEST, PULL_RESPONSE, ACK, ERROR, STALE_PEER_NOTICE,
+                    SNAPSHOT_REQUEST, SNAPSHOT_CHUNK, SNAPSHOT_DONE -> {
                     final MessageType ft = type;
                     final byte[] ff     = frame;
                     replicationExecutor.execute(() -> handleBusinessFrame(ctx, ft, ff));
@@ -144,6 +145,22 @@ public class ReplicationChannelHandler extends SimpleChannelInboundHandler<byte[
 
                 case PULL_RESPONSE -> {
                     BinaryMessage.PullResponse msg = BinaryMessage.decodePullResponse(frame);
+                    // BUG-3 FIX: apply the same epoch-fencing gate as PUSH.
+                    // Without this, a stale leader's pull-repair response
+                    // bypasses the fence and lands entries in the WAL/engine.
+                    List<WALEntry> pullEntries = WALSerializer.deserializePayload(msg.walBatch());
+                    if (!pullEntries.isEmpty()) {
+                        long incomingEpoch = pullEntries.get(0).leaderEpoch();
+                        EpochGuard.Decision gate = replicationManager.verifyIncomingEpoch(
+                                msg.sourceNodeId(),
+                                incomingEpoch,
+                                EpochGuard.BootMode.WARM);
+                        if (!gate.accepted()) {
+                            logger.warn("PULL_RESPONSE_REJECTED_FENCING source={} incomingEpoch={} reason={}",
+                                    msg.sourceNodeId(), incomingEpoch, gate.reason());
+                            return;
+                        }
+                    }
                     replicationManager.onPullResponse(msg.sourceNodeId(), msg.walBatch());
                 }
 
@@ -162,6 +179,23 @@ public class ReplicationChannelHandler extends SimpleChannelInboundHandler<byte[
                 case STALE_PEER_NOTICE -> {
                     BinaryMessage.StalePeerNotice msg = BinaryMessage.decodeStalePeerNotice(frame);
                     replicationManager.onStalePeerNotice(msg.sourceNodeId(), msg.floorSeq());
+                }
+
+                case SNAPSHOT_REQUEST -> {
+                    BinaryMessage.SnapshotRequest msg = BinaryMessage.decodeSnapshotRequest(frame);
+                    replicationManager.onSnapshotRequest(msg.sourceNodeId(), msg.floorSeq());
+                }
+
+                case SNAPSHOT_CHUNK -> {
+                    BinaryMessage.SnapshotChunk msg = BinaryMessage.decodeSnapshotChunk(frame);
+                    replicationManager.onSnapshotChunk(msg.sourceNodeId(), msg.transferId(),
+                            msg.fileName(), msg.chunkIndex(), msg.totalChunks(), msg.payload());
+                }
+
+                case SNAPSHOT_DONE -> {
+                    BinaryMessage.SnapshotDone msg = BinaryMessage.decodeSnapshotDone(frame);
+                    replicationManager.onSnapshotDone(msg.sourceNodeId(), msg.transferId(),
+                            msg.totalFiles(), msg.appliedSeq());
                 }
 
                 default -> { /* no-op */ }

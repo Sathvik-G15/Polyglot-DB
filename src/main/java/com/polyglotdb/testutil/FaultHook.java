@@ -50,7 +50,9 @@ public final class FaultHook {
         EPOCH_GUARD_BEFORE_FSYNC,
         EPOCH_GUARD_BEFORE_RENAME,
         EPOCH_GUARD_BEFORE_INMEM_FLIP,
-        SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP
+        SNAPSHOT_TRANSFER_BEFORE_APPLIED_SEQ_BUMP,
+        SNAPSHOT_TRANSFER_BEFORE_ENGINE_SWAP,
+        SNAPSHOT_TRANSFER_BEFORE_REOPEN
     }
 
     /** Behaviour executed when a window is first visited. */

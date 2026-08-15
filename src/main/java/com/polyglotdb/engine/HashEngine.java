@@ -549,8 +549,16 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
         return capacityDropEvents.get();
     }
 
-    private void saveToDisk() throws StorageException {
+    private synchronized void saveToDisk() throws StorageException {
         var snapshot = map.entrySet().stream().toList();
+
+        try {
+            if (tempFile.getParent() != null) {
+                Files.createDirectories(tempFile.getParent());
+            }
+        } catch (IOException e) {
+            throw new StorageException("Failed to create directory for HashEngine persistence", e);
+        }
 
         try (var out = new DataOutputStream(
                 Files.newOutputStream(tempFile))) {
@@ -588,12 +596,17 @@ public class HashEngine implements StorageEngine, EnginePersistenceContract {
         }
 
         try {
-            Files.move(tempFile, persistenceFile,
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Files.move(tempFile, persistenceFile,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                Files.move(tempFile, persistenceFile,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             throw new StorageException(
-                "Failed to atomically rename hash-engine file", e);
+                "Failed to rename hash-engine file: " + tempFile + " -> " + persistenceFile, e);
         }
 
         logger.debug("[HashEngine][{}] saved {} entries to disk",

@@ -217,10 +217,20 @@ public class SecondaryOverflowJournal implements AutoCloseable {
         );
     }
 
+    private void skipEntry() throws IOException {
+        file.skipBytes(8 + 4); // seq + opOrd
+        int keyLen = file.readInt();
+        int valLen = file.readInt();
+        file.skipBytes(8 + 8); // ts + epoch
+        int srcLen = file.readInt();
+        file.skipBytes(keyLen + valLen + srcLen);
+    }
+
     private void dropOldestHalf(int incomingSize) throws IOException {
         logger.info("SecondaryOverflowJournal {} exceeds max {} bytes. Dropping oldest entries.",
                 path, maxBytes);
-        int keepCount = count / 2;
+        int droppedCount = count / 2;
+        int keepCount = count - droppedCount;
         if (keepCount == 0) {
             file.setLength(HEADER_SIZE);
             writeHeader(0);
@@ -229,13 +239,13 @@ public class SecondaryOverflowJournal implements AutoCloseable {
         }
 
         file.seek(HEADER_SIZE);
-        List<WALEntry> older = new ArrayList<>(keepCount);
-        for (int i = 0; i < keepCount; i++) {
-            older.add(readEntry());
+        // BUG-5 FIX: skip the dropped entries without allocating memory or deserializing objects.
+        for (int i = 0; i < droppedCount; i++) {
+            skipEntry();
         }
 
-        List<WALEntry> newer = new ArrayList<>(count - keepCount);
-        for (int i = keepCount; i < count; i++) {
+        List<WALEntry> newer = new ArrayList<>(keepCount);
+        for (int i = 0; i < keepCount; i++) {
             newer.add(readEntry());
         }
 
@@ -245,9 +255,9 @@ public class SecondaryOverflowJournal implements AutoCloseable {
             writeEntry(e);
         }
 
-        older.clear();
+        count = newer.size();
         logger.info("SecondaryOverflowJournal drop complete: kept {} entries, dropped {}",
-                newer.size(), keepCount);
+                newer.size(), droppedCount);
     }
 
     public void drainAll(Consumer<List<WALEntry>> consumer) throws IOException {

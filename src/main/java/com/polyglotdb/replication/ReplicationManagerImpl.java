@@ -47,14 +47,16 @@ public class ReplicationManagerImpl implements ReplicationManager {
     private final Map<io.netty.channel.ChannelId, ConnectionState> channelStates = new ConcurrentHashMap<>();
 
     /**
-     * Phase-4 invariant I12 stub: snapshot transfer between peers for
+     * Phase-4 invariant I12: snapshot transfer between peers for
      * STALE_RESYNC recovery. Default is {@link NoOpSnapshotTransfer}
-     * which logs and reports {@code NOT_SUPPORTED}. Wired into
-     * {@link #markPeerForStaleResync(String, long)} so the gap
-     * becomes greppable as coming from the snapshot-transfer stub.
+     * which logs and reports {@code NOT_SUPPORTED}. When the primary
+     * engine is a {@link RocksDBEngine}, this is replaced with a real
+     * {@link RocksDBSnapshotTransfer} that streams a checkpoint over the
+     * Netty mesh and installs it on the stale peer. Wired into
+     * {@link #markPeerForStaleResync(String, long)} so the gap becomes
+     * recoverable (Phase-4 I12).
      */
-    private final com.polyglotdb.replication.snapshot.SnapshotTransferService snapshotTransferService =
-        new com.polyglotdb.replication.snapshot.NoOpSnapshotTransfer();
+    private final com.polyglotdb.replication.snapshot.SnapshotTransferService snapshotTransferService;
 
     /**
      * Phase-2 audit Action 5: per-peer bounded queues for the push loop.
@@ -184,10 +186,26 @@ public class ReplicationManagerImpl implements ReplicationManager {
             ? new EpochStore(config.dataDir())
             : null;
         this.walWatermark = sharedWatermark;
+        // Phase-4 I12: wire a real snapshot-transfer service when the
+        // primary engine supports RocksDB checkpoints; otherwise keep the
+        // NoOp fallback (logs the gap, reports NOT_SUPPORTED).
+        if (engine instanceof com.polyglotdb.engine.RocksDBEngine rdb) {
+            this.snapshotTransferService = new com.polyglotdb.replication.snapshot.RocksDBSnapshotTransfer(
+                rdb, localNodeId, config.dataDir(),
+                (peerId, appliedSeq) -> onSnapshotInstalled(peerId, appliedSeq));
+        } else {
+            this.snapshotTransferService =
+                new com.polyglotdb.replication.snapshot.NoOpSnapshotTransfer();
+        }
     }
 
     public void setPeerConnectionManager(PeerConnectionManager pcm) {
         this.connectionManager = pcm;
+        // Phase-4 I12: give the snapshot service the outbound frame sender.
+        if (snapshotTransferService
+                instanceof com.polyglotdb.replication.snapshot.RocksDBSnapshotTransfer rst) {
+            rst.setConnectionManager(pcm);
+        }
     }
 
     public PeerConnectionManager getConnectionManager() {
@@ -339,10 +357,12 @@ public class ReplicationManagerImpl implements ReplicationManager {
      */
     private void pushWorkerLoop(int workerIdx) {
         Thread.currentThread().setName("replication-push-worker-" + workerIdx);
-        java.util.List<BoundedPushQueue<Runnable>> queues =
-            new java.util.ArrayList<>(pushQueuesByPeerId.values());
         int idx = 0;
         while (!Thread.currentThread().isInterrupted()) {
+            // BUG-10 FIX: re-read pushQueuesByPeerId.values() each iteration so
+            // dynamically added peers are serviced by worker loops.
+            java.util.List<BoundedPushQueue<Runnable>> queues =
+                new java.util.ArrayList<>(pushQueuesByPeerId.values());
             boolean didWork = false;
             for (int i = 0; i < queues.size(); i++) {
                 BoundedPushQueue<Runnable> q = queues.get((idx + i) % queues.size());
@@ -362,7 +382,13 @@ public class ReplicationManagerImpl implements ReplicationManager {
                 // idle. 5 ms is a small fraction of the scheduler tick
                 // (≥ 50 ms) so the latency cost is negligible.
                 if (queues.isEmpty()) {
-                    return;
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    continue;
                 }
                 Runnable polled;
                 try {
@@ -525,7 +551,9 @@ public class ReplicationManagerImpl implements ReplicationManager {
         // --- Duplicate detection: trim already-applied prefix ---------------
         if (batchFirstSeq < expectedSeq) {
             long overlap = expectedSeq - batchFirstSeq;
-            if (overlap >= entries.size()) {
+            // BUG-15 FIX: guard against overlap > Integer.MAX_VALUE which would overflow
+            // when cast to int.
+            if (overlap >= entries.size() || overlap > Integer.MAX_VALUE) {
                 // Entire batch already applied — re-ACK will be sent by caller.
                 logger.info("DUPLICATE_PUSH from {} batchFirst={} walLast={} — skipped",
                         sourceNodeId, batchFirstSeq, walLastSeq);
@@ -681,6 +709,10 @@ public class ReplicationManagerImpl implements ReplicationManager {
      */
     private void markPeerForPullRepair(String peerId, long expectedSeq) {
         ReplicationPeerState state = peerStates.computeIfAbsent(peerId, ReplicationPeerState::new);
+        if (state.state() == ReplicationState.STALE_RESYNC) {
+            // Already diagnosed as stale beyond the peer's floor; do not regress to PULL_REPAIR
+            return;
+        }
         state.recordFailure();
         state.transitionTo(ReplicationState.PULL_REPAIR);
         // Remember where we expected the peer to be so the next pull request
@@ -727,6 +759,64 @@ public class ReplicationManagerImpl implements ReplicationManager {
             snapshotTransferService.requestSnapshotTransfer(peerId, oldLastAcked, floorSeq);
         if (outcome == com.polyglotdb.replication.snapshot.SnapshotTransferService.Outcome.FAILED) {
             logger.error("STALE_RESYNC peer {} — snapshot transfer failed", peerId);
+        }
+    }
+
+    /**
+     * Phase-4 I12: called by {@link RocksDBSnapshotTransfer} after a
+     * snapshot checkpoint has been installed into the local engine. The
+     * peer is now caught up to {@code appliedSeq} — advance the WAL
+     * high-watermark for that source and transition the peer from
+     * {@code STALE_RESYNC} back to {@code SYNCED}, resuming the normal
+     * push loop.
+     */
+    private void onSnapshotInstalled(String peerId, long appliedSeq) {
+        logger.info("SNAPSHOT_INSTALLED peer={} appliedSeq={}", peerId, appliedSeq);
+        if (wal != null) {
+            wal.advanceLastSeen(peerId, appliedSeq);
+        }
+        ReplicationPeerState state = peerStates.get(peerId);
+        if (state != null) {
+            synchronized (state) {
+                state.updateLastAcked(appliedSeq);
+                state.resetFailures();
+                state.transitionTo(ReplicationState.SYNCED);
+            }
+        }
+        // The local engine now contains everything up to appliedSeq — feed
+        // the watermark so the truncator's floor and the quorum waiters
+        // observe the progress.
+        onLocalApplied(appliedSeq);
+        if (walWatermark != null) {
+            walWatermark.observed(peerId, appliedSeq);
+        }
+        fireQuorumWaiters(appliedSeq, peerId);
+        logger.info("STALE_RESYNC peer {} recovered via snapshot (SYNCED)", peerId);
+    }
+
+    @Override
+    public void onSnapshotRequest(String sourceNodeId, long floorSeq) {
+        if (snapshotTransferService
+                instanceof com.polyglotdb.replication.snapshot.RocksDBSnapshotTransfer rst) {
+            rst.onSnapshotRequest(sourceNodeId, floorSeq);
+        }
+    }
+
+    @Override
+    public void onSnapshotChunk(String sourceNodeId, int transferId, String fileName,
+                                int chunkIndex, int totalChunks, byte[] payload) {
+        if (snapshotTransferService
+                instanceof com.polyglotdb.replication.snapshot.RocksDBSnapshotTransfer rst) {
+            rst.onSnapshotChunk(sourceNodeId, transferId, fileName,
+                    chunkIndex, totalChunks, payload);
+        }
+    }
+
+    @Override
+    public void onSnapshotDone(String sourceNodeId, int transferId, int totalFiles, long appliedSeq) {
+        if (snapshotTransferService
+                instanceof com.polyglotdb.replication.snapshot.RocksDBSnapshotTransfer rst) {
+            rst.onSnapshotDone(sourceNodeId, transferId, totalFiles, appliedSeq);
         }
     }
 
@@ -1231,13 +1321,8 @@ public class ReplicationManagerImpl implements ReplicationManager {
         void wake(boolean success) {
             if (resolved) return;
             resolved = true;
-            if (success) {
-                latch.countDown();
-            } else {
-                // Force-wake any waiter parked on this latch (timeout
-                // path); success=false is conveyed by the timeout return.
-                latch.countDown();
-            }
+            // BUG-24 FIX: always unblock the latch; the waiter evaluates whether quorum was met.
+            latch.countDown();
         }
     }
 }

@@ -248,6 +248,10 @@ public class WriteCoordinator {
                        java.util.concurrent.atomic.AtomicReference<com.polyglotdb.wal.WALEntry> outEntry,
                        boolean commitAfter)
             throws StorageException {
+        // BUG-21 FIX: throttle PUTs under replication lag matching doDelete().
+        if (replicationManager != null && replicationManager.isBackpressureNeeded()) {
+            throw new StorageException("Replication lag exceeded, backpressure active");
+        }
         try {
             long seq;
             if (effectiveMode() != WalMode.SYNCHRONOUS) {
@@ -488,7 +492,9 @@ public class WriteCoordinator {
         if (primaryEngine instanceof com.polyglotdb.engine.EnginePersistenceContract epc) {
             epc.advanceAppliedSeq(seq);
         }
-        walIndex.evictUpToSequence(seq);
+        if (secondaryQueue == null) {
+            walIndex.evictUpToSequence(seq);
+        }
     }
 
     public StorageEngine getPrimaryEngine() {

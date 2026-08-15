@@ -110,6 +110,23 @@ public class NettyReplicationClient {
                         reconnectAttempts.set(0);
                         logger.info("Connected to peer {}", peerId);
                         sendHello();
+                        // A peer that restarts on the same port tears down our
+                        // established outbound channel. Without a reconnect-on-
+                        // close, the outbound link stays dead forever and the
+                        // peer can never be reached again (e.g. the snapshot
+                        // chunks that the healthy node streams back to a
+                        // restarted stale peer are silently dropped). Listen
+                        // on closeFuture and schedule a reconnect so the mesh
+                        // heals itself after a peer bounce.
+                        future.channel().closeFuture().addListener(
+                            (ChannelFutureListener) closed -> {
+                                if (stopped.get()) {
+                                    return;
+                                }
+                                logger.info("Channel to peer {} closed — scheduling reconnect", peerId);
+                                channel = null;
+                                scheduleReconnect();
+                            });
                     } else {
                         logger.warn("Failed to connect to peer {}: {}",
                             peerId, future.cause().getMessage());

@@ -4,6 +4,8 @@ import com.polyglotdb.coordinator.WriteCoordinator;
 import com.polyglotdb.core.OperationType;
 import com.polyglotdb.engine.RocksDBEngine;
 import com.polyglotdb.hybrid.HybridReplicationCoordinator.LeaderSource;
+import com.polyglotdb.hybrid.HybridReplicationCoordinator.LeaderSnapshot;
+import com.polyglotdb.hybrid.HybridReplicationCoordinator.LeaseStatus;
 import com.polyglotdb.replication.ReplicationManager;
 import com.polyglotdb.wal.WAL;
 import com.polyglotdb.wal.WALEntry;
@@ -190,6 +192,11 @@ class HybridReplicationCoordinatorTest {
         @Override public boolean ownsLease()       { return ownsLease; }
         @Override public long currentEpoch()       { return epoch.get(); }
         @Override public String currentLeaderId()  { return leaderId.get(); }
+        @Override
+        public LeaderSnapshot snapshot() {
+            LeaseStatus status = ownsLease ? LeaseStatus.HELD : LeaseStatus.LOST;
+            return new LeaderSnapshot(status, epoch.get(), leaderId.get());
+        }
     }
 
     static class FakeReplicationManager implements ReplicationManager {

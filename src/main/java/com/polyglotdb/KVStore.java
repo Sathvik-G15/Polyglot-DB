@@ -111,6 +111,14 @@ public class KVStore implements AutoCloseable {
     private static final int DEFAULT_SECONDARY_QUEUE_CAPACITY = 10_000;
 
     /**
+     * Counter for naming replication worker threads uniquely across thread pools.
+     * BUG-4 FIX: static counter outside thread factory lambdas so threads are named
+     * replication-1, replication-2, etc. instead of all being named replication-1.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger REPLICATION_THREAD_COUNTER =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /**
      * Root directory for all data files.
      * Stored for logging and to construct subdirectory paths.
      */
@@ -383,6 +391,7 @@ public class KVStore implements AutoCloseable {
                     java.util.Optional.ofNullable(hashEngine),
                     wal,
                     overflowJournal);
+            this.syncWorker.setWalIndex(this.walIndex);
             this.syncThread = new Thread(syncWorker, "sync-worker-lmdb");
             this.syncThread.start();
             logger.info("Secondary engine (LMDB) started with WAL rehydration enabled");
@@ -490,7 +499,7 @@ public class KVStore implements AutoCloseable {
 
         this.replicationExecutor =
             java.util.concurrent.Executors.newCachedThreadPool(r -> {
-                Thread t = new Thread(r, "replication-" + new java.util.concurrent.atomic.AtomicInteger(1).getAndIncrement());
+                Thread t = new Thread(r, "replication-" + REPLICATION_THREAD_COUNTER.getAndIncrement());
                 return t;
             });
 
@@ -712,7 +721,7 @@ public class KVStore implements AutoCloseable {
         this.replicationExecutor =
             java.util.concurrent.Executors.newCachedThreadPool(r -> {
                 Thread t = new Thread(r,
-                    "replication-" + new java.util.concurrent.atomic.AtomicInteger(1).getAndIncrement());
+                    "replication-" + REPLICATION_THREAD_COUNTER.getAndIncrement());
                 return t;
             });
 
@@ -1444,6 +1453,11 @@ public class KVStore implements AutoCloseable {
         if (syncWorker != null) {
             syncWorker.stop();
         }
+        if (syncThread != null) {
+            // BUG-9 FIX: interrupt the worker thread so it doesn't block for up to
+            // 100ms in queue.poll(100, TimeUnit.MILLISECONDS) or hang on shutdown.
+            syncThread.interrupt();
+        }
 
         // Phase-2 (hybrid) close ordering: stop the control plane
         // AFTER the data plane so no epoch transitions race against
@@ -1457,14 +1471,15 @@ public class KVStore implements AutoCloseable {
         }
 
         if (replicationExecutor != null) {
-            replicationExecutor.shutdownNow();
+            // BUG-16 FIX: await termination of replication executor with a quiet shutdown
+            shutdownExecutorQuietly(replicationExecutor);
         }
 
         if (syncThread != null) {
             try {
-                syncThread.join(5000);
+                syncThread.join(2000);
                 if (syncThread.isAlive()) {
-                    logger.warn("SyncWorker thread did not terminate within 5s");
+                    logger.warn("SyncWorker thread did not terminate within 2s");
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

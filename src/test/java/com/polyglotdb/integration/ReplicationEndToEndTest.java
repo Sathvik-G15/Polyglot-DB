@@ -103,6 +103,13 @@ class ReplicationEndToEndTest {
         ReplicationManager rmA = nodeA.getReplicationManager();
         assertThat(rmA).isNotNull();
 
+        Awaitility.await()
+            .atMost(Duration.ofSeconds(10))
+            .until(() -> {
+                ReplicationPeerState peerState = rmA.getPeerState("nodeB");
+                return peerState != null && peerState.state() == ReplicationState.STEADY;
+            });
+
         ReplicationPeerState peerState = rmA.getPeerState("nodeB");
         assertThat(peerState).isNotNull();
         assertThat(peerState.state()).isEqualTo(ReplicationState.STEADY);

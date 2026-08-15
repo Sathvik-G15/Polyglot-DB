@@ -16,10 +16,9 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Phase-4 / stale-peer resync failure-mode coverage.
  *
- * <p>Since the snapshot-transfer wire protocol (Phase-4 I12) is not yet
- * implemented, the {@link NoOpSnapshotTransfer} returns {@code FAILED}.
- * This test verifies that the system behaves <b>correctly under that
- * failure</b> rather than silently losing data:
+ * <p>Since the snapshot-transfer wire protocol (Phase-4 I12) is now
+ * implemented (RocksDBSnapshotTransfer), this test verifies the full
+ * recovery path:
  *
  * <ul>
  *   <li>When a peer falls behind the truncation floor, it receives
@@ -27,12 +26,16 @@ import static org.junit.jupiter.api.Assertions.*;
  *       (not {@code FAILED}).</li>
  *   <li>The truncation floor is preserved and surfaced via the peer state.</li>
  *   <li>No silent data loss occurs — the leading peer's watermark stays
- *       monotone, and the stale peer's WAL remains intact (entries below
- *       the floor are not accidentally accepted).</li>
+ *       monotone.</li>
+ *   <li>After the real snapshot transfer completes, the stale peer's
+ *       engine converges to the leading peer's state and the peer returns
+ *       to {@code SYNCED}.</li>
  * </ul>
  *
- * <p>When I12 lands, this test will be extended to assert full convergence
- * after a real snapshot transfer.
+ * <p>Pre-I12 the stale peer stayed STALE_RESYNC permanently with a
+ * NoOpSnapshotTransfer reporting NOT_SUPPORTED; that failure-mode is
+ * preserved as the fallback behavior when the engine is not a
+ * {@link RocksDBEngine}.
  */
 class StalePeerResyncCrashTest {
 
@@ -119,11 +122,22 @@ class StalePeerResyncCrashTest {
                     "A's watermark regressed: was " + watermarkBeforeKill
                         + " now " + watermarkAfterKill);
 
-                // 6) No silent acceptance of data below the floor.
-                // The keys written during the outage (k10..k49) must NOT
-                // appear on B until a real snapshot transfer lands.
-                assertNull(bReopened.get("k49"),
-                    "stale peer must NOT silently accept entries below the floor");
+                // 6) Real snapshot transfer (Phase-4 I12) now converges the
+                // stale peer: B installs A's checkpoint and catches up to
+                // the post-outage writes (k10..k49), then returns to SYNCED.
+                boolean converged = waitForKey(bReopened, "k49", 30_000);
+                assertTrue(converged,
+                    "stale peer B must recover k49 via snapshot transfer (I12)");
+                assertEquals("v49", new String(bReopened.get("k49")));
+
+                ReplicationPeerState after = mgr.getPeerState(a.nodeId);
+                // After the install the peer is SYNCED; B's push loop then
+                // settles it to STEADY (nothing to push to A), so both are
+                // valid "recovered" states.
+                assertTrue(after.state() == ReplicationState.SYNCED
+                        || after.state() == ReplicationState.STEADY,
+                    "peer A must return to SYNCED/STEADY after the snapshot install, was "
+                        + after.state());
             }
         }
     }

@@ -43,6 +43,14 @@ abstract class AbstractYcsbWorkloadTest {
     protected long seed() { return Long.getLong("polyglotdb.ycsb.seed", 42L); }
     protected int valueBytes() { return Integer.getInteger("polyglotdb.ycsb.valueBytes", 64); }
 
+    protected boolean enableSecondary() {
+        return Boolean.parseBoolean(System.getProperty("polyglotdb.ycsb.enableSecondary", "true"));
+    }
+
+    protected boolean enableHashCache() {
+        return Boolean.parseBoolean(System.getProperty("polyglotdb.ycsb.enableHashCache", "true"));
+    }
+
     /** Subclass returns the workload to drive. */
     protected abstract YcsbWorkload workload();
 
@@ -54,7 +62,11 @@ abstract class AbstractYcsbWorkloadTest {
 
     protected final void runWorkload() throws Exception {
         YcsbWorkload wl = workload();
-        try (KVStore store = new KVStore.Builder().dataDir(tmp.resolve("ycsb-" + wl.label())).build()) {
+        try (KVStore store = new KVStore.Builder()
+                .dataDir(tmp.resolve("ycsb-" + wl.label()))
+                .enableSecondary(enableSecondary())
+                .enableHashCache(enableHashCache())
+                .build()) {
             ZipfianKeyGen keys = new ZipfianKeyGen(cardinality(), 0.99, seed());
             WorkloadRunner runner = new WorkloadRunner(
                 store, wl.definition(), keys,

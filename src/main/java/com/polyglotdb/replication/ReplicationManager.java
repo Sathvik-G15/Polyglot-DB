@@ -31,6 +31,29 @@ public interface ReplicationManager {
     void onError(ErrorCode code, String message);
     void onStalePeerNotice(String sourceNodeId, long floorSeq);
     void onBackpressure(String peerId);
+
+    /**
+     * Phase-4 I12: a peer has requested a full snapshot because our WAL
+     * floor has advanced past its divergence gap. The implementation
+     * should create a local engine checkpoint and stream it back as
+     * {@code SNAPSHOT_CHUNK} frames. Default no-op for stubs.
+     */
+    default void onSnapshotRequest(String sourceNodeId, long floorSeq) { /* no-op */ }
+
+    /**
+     * Phase-4 I12: a chunk of an in-flight snapshot transfer.
+     * Accumulated by the receiving side until {@link #onSnapshotDone}
+     * triggers the install.
+     */
+    default void onSnapshotChunk(String sourceNodeId, int transferId, String fileName,
+                                 int chunkIndex, int totalChunks, byte[] payload) { /* no-op */ }
+
+    /**
+     * Phase-4 I12: the sender has finished streaming the snapshot. The
+     * receiving side should install it (engine dir swap + reopen + applied
+     * seq bump) and transition the peer back to {@code SYNCED}.
+     */
+    default void onSnapshotDone(String sourceNodeId, int transferId, int totalFiles, long appliedSeq) { /* no-op */ }
     boolean isBackpressureNeeded();
     long getPeerLag(String peerId);
     ReplicationPeerState getPeerState(String peerId);

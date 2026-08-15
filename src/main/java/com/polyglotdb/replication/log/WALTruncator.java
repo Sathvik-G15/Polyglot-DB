@@ -176,13 +176,12 @@ public class WALTruncator implements AutoCloseable {
             return;
         }
 
-        Path walPath = getWalPath();
-        if (walPath == null) {
-            logger.warn("WALTruncator requires direct WAL access; truncation deferred");
+        try {
+            wal.truncateShardBelow(wal.localNodeId(), truncateFloor);
+        } catch (WALException e) {
+            logger.error("WAL truncation failed", e);
             return;
         }
-
-        truncateWALFile(walPath, toKeep, truncateFloor);
 
         // ---- Dangerous window: BEFORE_LAST_TRUNCATED_BUMP -----------------
         // After the rename completes, the in-memory lastTruncatedSeq
